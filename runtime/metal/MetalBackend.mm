@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
@@ -2820,6 +2821,14 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
     impl_->sampleDeviceMemory();
+}
+
+void MetalBackend::beginResidencyBatch() {
+    if (impl_->residency) impl_->residency->beginBatch();
+}
+
+void MetalBackend::endResidencyBatch(bool requestUse) {
+    if (impl_->residency) impl_->residency->endBatch(requestUse);
 }
 
 void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const MetalBuffer> reached) {

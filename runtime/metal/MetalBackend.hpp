@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #pragma once
 
 #include "Supervision.hpp"
@@ -466,6 +467,8 @@ public:
   // contents undefined until written.
   void releaseMemory(const MetalBuffer &buffer);
   void restoreMemory(const MetalBuffer &buffer);
+  void beginResidencyBatch();
+  void endResidencyBatch(bool requestUse = true);
   // Names the Addressed buffers whose GPU addresses the bytes of `table`, a
   // view of a Shared buffer, hold: each encoder that uses the table makes
   // them resident (useResources, for reading and writing) as the command is
