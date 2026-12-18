@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
@@ -170,6 +171,7 @@ LoadedModel loadModel(metal::MetalBackend &backend,
                                                   result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  result.draft.compactVocabPath = root / "draft" / "draft_vocab.u32";
   result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

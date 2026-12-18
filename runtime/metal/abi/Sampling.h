@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #pragma once
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
@@ -207,9 +208,10 @@ struct SelectorBatchParams {
   uint32_t leading;
   uint32_t trailing;
   uint32_t shards;
+  uint32_t has_token_map;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

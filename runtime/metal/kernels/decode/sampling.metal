@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/split_reduce.h"
 
@@ -1118,7 +1119,8 @@ kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
     device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
+    device const uint *token_map [[buffer(3)]],
+    constant SelectorBatchParams &params [[buffer(4)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1233,9 +1235,13 @@ kernel void draft_select_top16_sharded(
     }
     if (thread_index == rank) {
       // The empty sentinel stays one.
-      partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
-                                          ? best_id
-                                          : best_id - params.leading + params.trailing;
+      uint mapped = best_id;
+      if (best_id != 0xffffffffu) {
+        mapped = params.has_token_map
+                     ? token_map[best_id]
+                     : (best_id < params.leading ? best_id : best_id - params.leading + params.trailing);
+      }
+      partial_ids[group * K + rank] = mapped;
       partial_values[group * K + rank] = best;
     }
     if (head_value == best && head_id == best_id)

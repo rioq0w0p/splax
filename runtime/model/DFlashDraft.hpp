@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #pragma once
 
 #include "Model.hpp"
@@ -12,6 +13,7 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <array>
 #include <memory>
 #include <span>
@@ -250,6 +252,7 @@ struct DFlashDraftWeights final {
   // (kDraftMaskEmbedding).
   metal::MetalBuffer maskEmbedding;
   std::vector<WeightFileRecord> files;
+  std::filesystem::path compactVocabPath;
   uint64_t actualAllocatedBytes = 0;
 };
 
@@ -269,6 +272,7 @@ struct DFlashDraftStep final {
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
   ops::DraftVocabulary vocabulary;
+  bool useCompact = false;
 };
 
 // Builds the draft layer graph and its proposal selection
@@ -376,6 +380,9 @@ private:
   // planned as the subset's (ops::Projection::plannedAs), whose arenas then
   // hold it on every device.
   ops::Projection subsetHead_;
+  ops::Projection compactHead_;
+  metal::MetalBuffer compactTokenMap_;
+  std::vector<uint8_t> compactMask_;
   ops::Projection narrowSubsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.

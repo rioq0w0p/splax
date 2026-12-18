@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #include "DFlashDraft.hpp"
 #include "Checked.hpp"
 #include "DraftCheckpoint.hpp"
@@ -6,6 +7,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -49,6 +53,106 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
   const std::array<ops::Projection::RowRange, 2> rows = subset.rows(head.outputSize);
   return head.rows(backend, {rows[0], rows[1]});
 }
+
+std::filesystem::path resolveCompactVocabPath(const std::filesystem::path &defaultPath) {
+  if (const char *env = std::getenv("SPLASH_DRAFT_VOCAB_FILE")) {
+    const std::string_view sv(env);
+    if (sv.empty() || sv == "0" || sv == "off" || sv == "none") return {};
+    return std::filesystem::path(sv);
+  }
+  return defaultPath;
+}
+
+bool buildCompactHead(metal::MetalBackend &backend, const ops::Projection &head,
+                      const std::filesystem::path &path, ops::Projection &compactHead,
+                      metal::MetalBuffer &tokenMap, std::vector<uint8_t> &mask) {
+  if (path.empty() || head.blocks().segments.size() != 1 || head.rotation) return false;
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return false;
+  const std::streamoff bytes = in.tellg();
+  if (bytes <= 0 || (bytes % static_cast<std::streamoff>(sizeof(uint32_t))) != 0) return false;
+  const size_t count = static_cast<size_t>(bytes) / sizeof(uint32_t);
+  if (!count || count >= head.outputSize || (count % QUANT_TILE_ROWS) != 0) return false;
+  std::vector<uint32_t> tokens(count);
+  in.seekg(0, std::ios::beg);
+  if (!in.read(reinterpret_cast<char *>(tokens.data()), bytes)) return false;
+  for (size_t i = 0; i < count; ++i) {
+    if (tokens[i] >= head.outputSize || (i > 0 && tokens[i] <= tokens[i - 1])) return false;
+  }
+
+  const ops::QuantizedSegment &src = head.blocks().segments.front();
+  if (!src.plane0.contents()) return false;
+  const uint32_t rows = static_cast<uint32_t>(count);
+
+  ops::QuantizedSegment dst;
+  if (src.isFloat()) {
+    const uint64_t rowBytes = ops::QuantizedSegment::rowBytes(src.formatId, src.inputSize);
+    if (!rowBytes) return false;
+    metal::MetalBuffer dstBuf =
+        backend.allocateBuffer(uint64_t{rows} * rowBytes, metal::BufferStorage::Shared, "draft/compact-head-rows");
+    const auto *srcPtr = static_cast<const uint8_t *>(src.plane0.contents());
+    auto *dstPtr = static_cast<uint8_t *>(dstBuf.contents());
+    for (uint32_t r = 0; r < rows; ++r)
+      std::memcpy(dstPtr + uint64_t{r} * rowBytes, srcPtr + uint64_t{tokens[r]} * rowBytes, rowBytes);
+    dst = ops::QuantizedSegment::rows(src.formatId, rows, src.inputSize, std::move(dstBuf));
+  } else {
+    const QuantFormat &fmt = src.format();
+    const uint64_t groups = src.inputSize / 32;
+    const uint64_t metaGroups = fmt.meta_groups ? groups / fmt.meta_groups : 0;
+    const uint64_t p0Bytes = uint64_t{rows} * groups * fmt.plane0_bytes;
+    const uint64_t p1Bytes = uint64_t{rows} * groups * fmt.plane1_bytes;
+    const uint64_t mBytes = uint64_t{rows} * metaGroups * fmt.meta_bytes;
+    if ((p1Bytes && !src.plane1.contents()) || (mBytes && !src.meta.contents())) return false;
+
+    metal::MetalBuffer dstP0 =
+        backend.allocateBuffer(p0Bytes, metal::BufferStorage::Shared, "draft/compact-head-p0");
+    metal::MetalBuffer dstP1 =
+        p1Bytes ? backend.allocateBuffer(p1Bytes, metal::BufferStorage::Shared, "draft/compact-head-p1")
+                : metal::MetalBuffer{};
+    metal::MetalBuffer dstMeta =
+        mBytes ? backend.allocateBuffer(mBytes, metal::BufferStorage::Shared, "draft/compact-head-meta")
+               : metal::MetalBuffer{};
+
+    const auto *srcP0 = static_cast<const uint8_t *>(src.plane0.contents());
+    auto *outP0 = static_cast<uint8_t *>(dstP0.contents());
+    const auto *srcP1 = p1Bytes ? static_cast<const uint8_t *>(src.plane1.contents()) : nullptr;
+    auto *outP1 = p1Bytes ? static_cast<uint8_t *>(dstP1.contents()) : nullptr;
+    const auto *srcMeta = mBytes ? static_cast<const uint8_t *>(src.meta.contents()) : nullptr;
+    auto *outMeta = mBytes ? static_cast<uint8_t *>(dstMeta.contents()) : nullptr;
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t sr = tokens[r];
+      const uint64_t dt = r / QUANT_TILE_ROWS, ds = r % QUANT_TILE_ROWS;
+      const uint64_t st = sr / QUANT_TILE_ROWS, ss = sr % QUANT_TILE_ROWS;
+      for (uint64_t g = 0; g < groups; ++g) {
+        const uint64_t dIdx = (dt * groups + g) * QUANT_TILE_ROWS + ds;
+        const uint64_t sIdx = (st * groups + g) * QUANT_TILE_ROWS + ss;
+        std::memcpy(outP0 + dIdx * fmt.plane0_bytes, srcP0 + sIdx * fmt.plane0_bytes, fmt.plane0_bytes);
+        if (p1Bytes)
+          std::memcpy(outP1 + dIdx * fmt.plane1_bytes, srcP1 + sIdx * fmt.plane1_bytes, fmt.plane1_bytes);
+      }
+      if (mBytes) {
+        for (uint64_t mg = 0; mg < metaGroups; ++mg) {
+          const uint64_t dIdx = (dt * metaGroups + mg) * QUANT_TILE_ROWS + ds;
+          const uint64_t sIdx = (st * metaGroups + mg) * QUANT_TILE_ROWS + ss;
+          std::memcpy(outMeta + dIdx * fmt.meta_bytes, srcMeta + sIdx * fmt.meta_bytes, fmt.meta_bytes);
+        }
+      }
+    }
+    dst = ops::QuantizedSegment::planes(src.formatId, rows, src.inputSize, std::move(dstP0), std::move(dstP1),
+                                        std::move(dstMeta));
+  }
+
+  compactHead = ops::Projection(rows, head.inputSize, ops::BlockWeights{{std::move(dst)}});
+  compactHead.destination = head.destination;
+  tokenMap = backend.allocateBuffer(uint64_t{rows} * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                    "draft/compact-token-map");
+  std::memcpy(tokenMap.contents(), tokens.data(), uint64_t{rows} * sizeof(uint32_t));
+  mask.assign(head.outputSize, 0);
+  for (const uint32_t t : tokens) mask[t] = 1;
+  return true;
+}
+
 
 } // namespace
 
@@ -158,6 +262,10 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
       (finish.tokens != head.outputSize &&
        (subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})))
     throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
+  if (finish.tokens == head.outputSize) {
+    const std::filesystem::path compactPath = resolveCompactVocabPath(weights.compactVocabPath);
+    buildCompactHead(backend_, head_, compactPath, compactHead_, compactTokenMap_, compactMask_);
+  }
 }
 
 ops::DraftVocabulary DFlashDraft::vocabulary(ops::DraftVocabulary subset,
@@ -185,9 +293,25 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
   const auto activeAnchors = std::span(anchors).first(lanes.size());
   if (narrowSubset_ != ops::DraftVocabulary{}) {
     const ops::DraftVocabulary narrow = vocabulary(narrowSubset_, tokens, activeAnchors);
-    if (narrow != ops::DraftVocabulary{}) return {cacheLengths, lanes, narrow};
+    if (narrow != ops::DraftVocabulary{}) return {cacheLengths, lanes, narrow, false};
   }
-  return {cacheLengths, lanes, vocabulary(subset_, tokens, activeAnchors)};
+  if (!compactMask_.empty()) {
+    constexpr size_t kCompactWindow = 32;
+    constexpr uint32_t kCompactMaxOov = 2;
+    bool ok = true;
+    for (size_t lane = 0; lane < lanes.size() && ok; ++lane) {
+      uint32_t oov = (anchors[lane] >= compactMask_.size() || !compactMask_[anchors[lane]]) ? 1u : 0u;
+      const std::span<const uint32_t> read = tokens[lane];
+      const std::span<const uint32_t> tail = read.last(std::min<size_t>(read.size(), kCompactWindow - 1));
+      for (const uint32_t t : tail) {
+        if (t >= compactMask_.size() || !compactMask_[t]) {
+          if (++oov > kCompactMaxOov) { ok = false; break; }
+        }
+      }
+    }
+    if (ok) return {cacheLengths, lanes, {}, true};
+  }
+  return {cacheLengths, lanes, vocabulary(subset_, tokens, activeAnchors), false};
 }
 
 const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const {
@@ -199,6 +323,13 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
+  if (step.useCompact) {
+    selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, {},
+                  compactHead_.outputSize, step.lanes,
+                  operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap,
+                  compactTokenMap_, compactHead_.outputSize);
+    return;
+  }
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
@@ -370,7 +501,7 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   // DecodeArena::linearScratchSize): only the draft's own projections keep
   // bf16 activations.
   const ops::Linear &target = operators_.decodeLinear();
-  const ops::Projection &vocabularyProjection = head(step.vocabulary);
+  const ops::Projection &vocabularyProjection = step.useCompact ? compactHead_ : head(step.vocabulary);
   const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
       graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
