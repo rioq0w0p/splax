@@ -1,0 +1,34 @@
+Splash (35B-Optimized Fork)
+Copyright (c) 2026 Contributors to this fork
+
+This product is a modified derivative work based on Splash (incoai/splash):
+  Upstream repository: https://github.com/incoai/splash
+  Upstream base version: v1.8.1 (commit 2589261feaeb32d6b50e64ae95ca90ea1c9f4e4d)
+  License: Apache License, Version 2.0 (see LICENSE)
+
+Summary of Modifications from Upstream incoai/splash v1.8.1:
+  1. Compact Draft Vocabulary Head (SPLASH_DRAFT_VOCAB_FILE):
+     - runtime/metal/abi/Sampling.h
+     - runtime/metal/kernels/decode/sampling.metal
+     - runtime/ops/DraftSelector.hpp, runtime/ops/DraftSelector.cpp
+     - runtime/model/DFlashDraft.hpp, runtime/model/DFlashDraft.cpp
+     - runtime/model/ModelFactory.cpp
+  2. Cross-Request Rolling N-gram Lookup Cache (SPLASH_CROSS_LOOKUP):
+     - runtime/model/LookupProposals.hpp, runtime/model/LookupProposals.cpp
+     - runtime/model/Runtime.cpp
+  3. Fast Weight Restore & Batched Residency Commits (SPLASH_FAST_RESTORE):
+     - runtime/metal/Residency.hpp
+     - runtime/metal/MetalBackend.hpp, runtime/metal/MetalBackend.mm
+     - runtime/model/WeightImages.hpp, runtime/model/WeightImages.cpp
+  4. Context-Aware Japanese Output Guard (SPLASH_JA_GUARD):
+     - server/ja_guard.py (added)
+     - server/frontend.py
+  5. Configurable Foreground Decode Gap Scheduling (SPLASH_DECODE_GAP_MS / SPLASH_FOREGROUND_DECODE_GAP_MS):
+     - runtime/engine/Engine.cpp
+     - runtime/engine/Scheduler.hpp, runtime/engine/Scheduler.cpp
+
+Third-Party Notices:
+  This distribution retains all third-party attributions and licenses from
+  upstream Splash in THIRD_PARTY_NOTICES (including MIT-licensed material from
+  llama.cpp, Looped Qwen, HumanEvalPack, and Apache-2.0 material from oMLX).
+  Model weights retain their respective licenses.
