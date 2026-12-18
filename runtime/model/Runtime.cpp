@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #include "model/Runtime.hpp"
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 #include "metal/abi/GDN.h"
@@ -38,6 +39,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iomanip>
@@ -59,6 +61,27 @@ namespace splash::model {
 namespace {
 
 using metal::BufferStorage;
+
+struct CrossLookupConfig final {
+  bool enabled = false;
+  bool logStats = false;
+};
+
+const CrossLookupConfig &crossLookupConfig() noexcept {
+  static const CrossLookupConfig config = []() {
+    CrossLookupConfig c;
+    const char *env = std::getenv("SPLASH_CROSS_LOOKUP");
+    c.enabled = env && env[0] == '1';
+    const char *stats = std::getenv("SPLASH_CROSS_LOOKUP_STATS");
+    c.logStats = stats && stats[0] == '1';
+    if (c.enabled) {
+      logLine("Cross-request lookup enabled (ring=", CrossRequestLookup::kRingSize,
+              " tokens, min_match=", CrossRequestLookup::kMinMatch, ")");
+    }
+    return c;
+  }();
+  return config;
+}
 using metal::CommandGraph;
 using metal::CommandTicket;
 using metal::CommandTiming;
@@ -456,6 +479,7 @@ struct Runtime::Impl {
     // The lookup chain its current cycle verifies beside its draft's tree:
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
+    bool lookupFromCross = false;
     std::vector<uint32_t> lookupChain;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
@@ -643,6 +667,12 @@ struct Runtime::Impl {
   // The lookup chains' acceptance, which every unconstrained request's
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
   LookupAcceptance lookupAcceptance;
+  CrossRequestLookup crossLookup;
+  LookupAcceptance crossLookupAcceptance;
+  std::vector<uint32_t> crossLookupScratch;
+  uint64_t crossProposals = 0;
+  uint64_t crossVerified = 0;
+  uint64_t crossAccepted = 0;
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -3070,11 +3100,22 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    const uint32_t maxChain = std::min(depth, SPLASH_TREE_CHAIN_TOKENS);
+    std::span<const uint32_t> chain = index.proposals(maxChain);
+    uint32_t length = chain.empty() ? 0 : index.match().length;
+    bool fromCross = false;
+    if (crossLookupConfig().enabled) {
+      const uint32_t crossLen = crossLookup.query(index.tokens(), maxChain, crossLookupScratch);
+      if (crossLen >= CrossRequestLookup::kMinMatch && (chain.empty() || crossLen >= length + 4)) {
+        chain = crossLookupScratch;
+        length = crossLen;
+        fromCross = true;
+      }
+    }
     if (chain.empty())
       return {};
-    const uint32_t length = index.match().length;
     const bool samples = samplingEnabled(entry);
+    const LookupAcceptance &acceptance = fromCross ? crossLookupAcceptance : lookupAcceptance;
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
     LaneProposals proposals{static_cast<uint32_t>(chain.size()), false, {}};
@@ -3083,11 +3124,12 @@ struct Runtime::Impl {
       tokens[at] = chain[at];
       for (uint32_t agreement = 0; agreement < SPLASH_TREE_AGREEMENTS; ++agreement)
         rates[at * SPLASH_TREE_AGREEMENTS + agreement] =
-            lookupAcceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
-      chance *= lookupAcceptance.rate(samples, length, at, LookupAgreement::Unknown);
+            acceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
+      chance *= acceptance.rate(samples, length, at, LookupAgreement::Unknown);
       proposals.chances.push_back(chance);
     }
     entry.lookupLength = length;
+    entry.lookupFromCross = fromCross;
     // A copy: its index grows when the cycle's selections commit.
     entry.lookupChain.assign(chain.begin(), chain.end());
     return proposals;
@@ -3552,8 +3594,15 @@ struct Runtime::Impl {
       const LookupOutcome outcome =
           lookupOutcome(entry.lookupChain, treeTokens, tree, std::min(laneResult.rows.rows, size),
                         {retainedTokens(laneResult), laneResult.retained}, candidates);
-      if (!outcome.verified.empty())
-        lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+      if (!outcome.verified.empty()) {
+        (entry.lookupFromCross ? crossLookupAcceptance : lookupAcceptance)
+            .observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+        if (entry.lookupFromCross) {
+          ++crossProposals;
+          crossVerified += outcome.verified.size();
+          crossAccepted += outcome.accepted;
+        }
+      }
     }
     if (verifyBudget && commits && !forcedStep) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
@@ -4824,6 +4873,17 @@ void Runtime::end(uint64_t requestId) {
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
     return;
+  if (crossLookupConfig().enabled && found->second.generatedTokens >= 4) {
+    constexpr size_t kMaxIngestTokens = 32768;
+    const auto &toks = found->second.tokens;
+    const size_t start = toks.size() > kMaxIngestTokens ? toks.size() - kMaxIngestTokens : 0;
+    impl_->crossLookup.ingest(std::span(toks).subspan(start), found->second.pendingToken);
+    if (crossLookupConfig().logStats) {
+      logLine("Cross-request lookup stats: ring_written=", impl_->crossLookup.totalWritten(),
+              " proposals=", impl_->crossProposals, " verified=", impl_->crossVerified,
+              " accepted=", impl_->crossAccepted);
+    }
+  }
   impl_->releaseImages(found->second);
   if (found->second.resident)
     impl_->releaseLane(found->second);

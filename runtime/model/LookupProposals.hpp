@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #pragma once
 
 // Proposals a request's own tokens make (prompt lookup): where its latest
@@ -9,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -247,5 +249,35 @@ struct LookupOutcome final {
 [[nodiscard]] LookupOutcome lookupOutcome(std::span<const uint32_t> chain, std::span<const uint32_t> treeTokens,
                                           std::span<const ops::TreeRow> tree, uint32_t verifyRows,
                                           std::span<const uint32_t> retained, std::span<const uint32_t> candidates);
+
+// Fixed-memory (~2.5 MiB) cross-request rolling N-gram lookup cache:
+// stores up to 131,072 recent tokens from completed requests separated by a
+// sentinel token and indexes 4-gram endings in a 4-way set-associative hash
+// table for <100 ns lossless speculative proposal lookup across turns/files.
+class CrossRequestLookup final {
+public:
+  static constexpr uint32_t kKeyLen = 4;
+  static constexpr uint32_t kMinMatch = 6;
+  static constexpr uint32_t kRingSize = 131072; // 128K tokens (512 KiB)
+  static constexpr uint32_t kRingMask = kRingSize - 1;
+  static constexpr uint32_t kBuckets = 65536; // 64K x 4-way x 8B (2.0 MiB)
+  static constexpr uint32_t kBucketMask = kBuckets - 1;
+  static constexpr uint32_t kWays = 4;
+  static constexpr uint32_t kSentinel = UINT32_MAX - 1;
+
+  void ingest(std::span<const uint32_t> tokens, std::optional<uint32_t> finalToken = std::nullopt);
+  [[nodiscard]] uint32_t query(std::span<const uint32_t> tail, uint32_t maxCount,
+                               std::vector<uint32_t> &out) const;
+  [[nodiscard]] uint64_t totalWritten() const noexcept { return totalWritten_; }
+
+private:
+  void ensureAllocated();
+  void appendToken(uint32_t token) noexcept;
+
+  std::vector<uint32_t> ring_;
+  std::vector<std::array<uint64_t, kWays>> buckets_;
+  uint64_t totalWritten_ = 0;
+  uint32_t runSinceSentinel_ = 0;
+};
 
 } // namespace splash::model

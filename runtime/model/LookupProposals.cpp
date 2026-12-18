@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #include "model/LookupProposals.hpp"
 
 #include <algorithm>
@@ -206,6 +207,112 @@ LookupOutcome lookupOutcome(std::span<const uint32_t> chain, std::span<const uin
     row = child;
   }
   return outcome;
+}
+
+namespace {
+
+uint64_t hash4Gram(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) noexcept {
+  uint64_t h = (uint64_t{t0} << 32) | t1;
+  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  h ^= (uint64_t{t2} << 32) | t3;
+  h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+  return h ^ (h >> 31);
+}
+
+} // namespace
+
+void CrossRequestLookup::ensureAllocated() {
+  if (ring_.empty()) {
+    ring_.assign(kRingSize, kSentinel);
+    buckets_.assign(kBuckets, {});
+  }
+}
+
+void CrossRequestLookup::appendToken(uint32_t token) noexcept {
+  const uint64_t pos = totalWritten_++;
+  ring_[pos & kRingMask] = token;
+  if (token == kSentinel) {
+    runSinceSentinel_ = 0;
+    return;
+  }
+  ++runSinceSentinel_;
+  if (runSinceSentinel_ >= kKeyLen) {
+    const uint32_t t0 = ring_[(pos - 3) & kRingMask];
+    const uint32_t t1 = ring_[(pos - 2) & kRingMask];
+    const uint32_t t2 = ring_[(pos - 1) & kRingMask];
+    const uint32_t t3 = token;
+    auto &bucket = buckets_[hash4Gram(t0, t1, t2, t3) & kBucketMask];
+    bucket[3] = bucket[2];
+    bucket[2] = bucket[1];
+    bucket[1] = bucket[0];
+    bucket[0] = pos + 1;
+  }
+}
+
+void CrossRequestLookup::ingest(std::span<const uint32_t> tokens, std::optional<uint32_t> finalToken) {
+  const size_t total = tokens.size() + (finalToken ? 1U : 0U);
+  if (total < kMinMatch + 4)
+    return;
+  ensureAllocated();
+  appendToken(kSentinel);
+  for (const uint32_t tok : tokens)
+    appendToken(tok == kSentinel ? kSentinel - 1 : tok);
+  if (finalToken)
+    appendToken(*finalToken == kSentinel ? kSentinel - 1 : *finalToken);
+}
+
+uint32_t CrossRequestLookup::query(std::span<const uint32_t> tail, uint32_t maxCount,
+                                   std::vector<uint32_t> &out) const {
+  out.clear();
+  if (ring_.empty() || tail.size() < kMinMatch || !maxCount)
+    return 0;
+  const size_t n = tail.size();
+  const uint32_t t0 = tail[n - 4];
+  const uint32_t t1 = tail[n - 3];
+  const uint32_t t2 = tail[n - 2];
+  const uint32_t t3 = tail[n - 1];
+  const auto &bucket = buckets_[hash4Gram(t0, t1, t2, t3) & kBucketMask];
+
+  const uint32_t maxLen = static_cast<uint32_t>(std::min<size_t>(n, LookupIndex::kLongestMatch));
+  uint32_t bestLen = 0;
+  uint64_t bestEnd = 0;
+
+  for (const uint64_t stored : bucket) {
+    if (!stored)
+      continue;
+    const uint64_t endPos = stored - 1;
+    if (endPos < kKeyLen - 1 || endPos + 1 >= totalWritten_)
+      continue;
+    if (totalWritten_ - endPos >= kRingSize)
+      continue;
+    if (ring_[(endPos + 1) & kRingMask] == kSentinel)
+      continue;
+    // Verify all 4 key tokens against hash collisions and sentinels
+    if (ring_[endPos & kRingMask] != t3 || ring_[(endPos - 1) & kRingMask] != t2 ||
+        ring_[(endPos - 2) & kRingMask] != t1 || ring_[(endPos - 3) & kRingMask] != t0)
+      continue;
+    uint32_t len = kKeyLen;
+    while (len < maxLen && endPos >= len && (totalWritten_ - (endPos - len)) < kRingSize) {
+      const uint32_t cand = ring_[(endPos - len) & kRingMask];
+      if (cand == kSentinel || cand != tail[n - 1 - len])
+        break;
+      ++len;
+    }
+    if (len > bestLen) {
+      bestLen = len;
+      bestEnd = endPos;
+    }
+  }
+  if (bestLen < kMinMatch)
+    return 0;
+  out.reserve(maxCount);
+  for (uint32_t k = 1; k <= maxCount && bestEnd + k < totalWritten_; ++k) {
+    const uint32_t nextTok = ring_[(bestEnd + k) & kRingMask];
+    if (nextTok == kSentinel)
+      break;
+    out.push_back(nextTok);
+  }
+  return out.empty() ? 0 : bestLen;
 }
 
 } // namespace splash::model
