@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
 #include "Supervision.hpp"
@@ -74,6 +75,7 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
                   .decodeGapMilliseconds = config_.decodeGapMilliseconds,
                   .limits = model.commandLimits()},
                  model) {
+  config_.decodeGapMilliseconds = scheduler_.snapshot().decodeGapTargetMilliseconds;
   if (!config_.maxContext || !config_.vocabularySize) {
     throw std::invalid_argument("context and vocabulary sizes must be positive");
   }

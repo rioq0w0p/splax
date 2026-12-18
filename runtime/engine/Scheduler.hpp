@@ -1,3 +1,4 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #pragma once
 
 #include "engine/Types.hpp"
@@ -33,6 +34,7 @@ enum class Phase : uint8_t {
 struct SchedulerConfig final {
   double decodeShare = 0.5;
   double decodeGapMilliseconds = 500.0;
+  double foregroundDecodeGapMilliseconds = 0.0;
   model::CommandLimits limits;
 };
 
@@ -330,6 +332,8 @@ private:
   // The rows of an uncontended command of the lane: a chunk, or a group's.
   [[nodiscard]] uint32_t ownRows(const Lane &lane) const;
   [[nodiscard]] bool contended(RequestPriority priority) const;
+  [[nodiscard]] bool hasForegroundDecoder() const noexcept;
+  [[nodiscard]] double effectiveDecodeGapMilliseconds() const noexcept;
   // The heaviest attention layer's pairs of `lanes` as one command.
   [[nodiscard]] uint64_t layerPairs(std::span<const model::PrefillLane> lanes) const;
   [[nodiscard]] bool withinPairs(std::span<const model::PrefillLane> lanes) const;

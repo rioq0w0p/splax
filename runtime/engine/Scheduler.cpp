@@ -1,7 +1,9 @@
+// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #include "engine/Scheduler.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace splash::engine {
@@ -62,10 +64,27 @@ uint64_t rowsOf(std::span<const model::PrefillLane> lanes) noexcept {
   return rows;
 }
 
+std::optional<double> parseEnvGapMs(const char *name) noexcept {
+  const char *raw = std::getenv(name);
+  if (!raw || !*raw)
+    return std::nullopt;
+  char *end = nullptr;
+  const double value = std::strtod(raw, &end);
+  if (end == raw || !std::isfinite(value) || value < 10.0 || value > 5000.0)
+    return std::nullopt;
+  return value;
+}
+
 } // namespace
 
 Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work)
     : config_(config), work_(work), decodeShare_(config.decodeShare) {
+  if (const auto envGap = parseEnvGapMs("SPLASH_DECODE_GAP_MS"))
+    config_.decodeGapMilliseconds = *envGap;
+  if (config_.foregroundDecodeGapMilliseconds <= 0.0) {
+    if (const auto envFgGap = parseEnvGapMs("SPLASH_FOREGROUND_DECODE_GAP_MS"))
+      config_.foregroundDecodeGapMilliseconds = *envFgGap;
+  }
   if (!std::isfinite(config_.decodeGapMilliseconds) || config_.decodeGapMilliseconds <= 0.0)
     throw std::invalid_argument("the decode gap target must be positive and finite");
   if (!config_.limits.commandRows || !config_.limits.maximumPasses)
@@ -494,6 +513,20 @@ bool Scheduler::contended(RequestPriority priority) const {
   });
 }
 
+bool Scheduler::hasForegroundDecoder() const noexcept {
+  return std::ranges::any_of(requests_, [](const auto &entry) {
+    const Request &peer = entry.second;
+    return (peer.phase == Phase::Decode || peer.phase == Phase::WaitingMask) &&
+           peer.spec.priority == RequestPriority::Foreground;
+  });
+}
+
+double Scheduler::effectiveDecodeGapMilliseconds() const noexcept {
+  if (config_.foregroundDecodeGapMilliseconds > 0.0 && hasForegroundDecoder())
+    return std::min(config_.decodeGapMilliseconds, config_.foregroundDecodeGapMilliseconds);
+  return config_.decodeGapMilliseconds;
+}
+
 uint64_t Scheduler::layerPairs(std::span<const model::PrefillLane> lanes) const {
   return work_.prefillWork(lanes, 0, 1).layerAttentionPairs;
 }
@@ -512,7 +545,7 @@ uint32_t Scheduler::passesFor(std::span<const model::PrefillLane> lanes, bool gr
 uint32_t Scheduler::passesOver(uint32_t layers, double layerMilliseconds) const {
   // Passes split the layers evenly (model::passLayers): the largest holds
   // ceil(layers / passes) of them.
-  const double fits = std::floor(config_.decodeGapMilliseconds / layerMilliseconds);
+  const double fits = std::floor(effectiveDecodeGapMilliseconds() / layerMilliseconds);
   const auto fit = static_cast<uint32_t>(std::clamp(fits, 1.0, double(layers)));
   return (layers + fit - 1) / fit;
 }
@@ -532,7 +565,10 @@ bool Scheduler::withinPairs(std::span<const model::PrefillLane> lanes) const {
 }
 
 uint32_t Scheduler::cutRows(const Lane &leader) const {
-  const uint32_t floor = std::max(kFloorRows, config_.limits.minimumUnitRows);
+  const double gapMs = effectiveDecodeGapMilliseconds();
+  const bool fgClamped = config_.foregroundDecodeGapMilliseconds > 0.0 && hasForegroundDecoder();
+  const uint32_t baseFloor = fgClamped ? uint32_t{256} : kFloorRows;
+  const uint32_t floor = std::max(baseFloor, config_.limits.minimumUnitRows);
   uint32_t rows = floor;
   if (measured_) {
     // The rows the last command ran in G at its time a row, fewer where this
@@ -542,7 +578,7 @@ uint32_t Scheduler::cutRows(const Lane &leader) const {
     const double deeper =
         measured_->pairs && pairs > double(measured_->pairs) ? double(measured_->pairs) / pairs : 1.0;
     rows = static_cast<uint32_t>(std::clamp(
-        measured_->rows * config_.decodeGapMilliseconds / measured_->milliseconds * deeper, double(floor),
+        measured_->rows * gapMs / measured_->milliseconds * deeper, double(floor),
         double(std::max(floor, kChunk))));
   }
   // A rest below the floor runs with the unit, up to a chunk.
@@ -824,7 +860,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   // nothing more: it is the unit in that decoder's gap. An untimed one leaves
   // no wait.
   if (prefill)
-    waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, config_.decodeGapMilliseconds) : 0.0);
+    waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, effectiveDecodeGapMilliseconds()) : 0.0);
   // The command served its lanes. One that committed its rows or a decode
   // step goes back to its own priority; one between its command's passes
   // keeps the command's, which a prompt of a higher one would abandon.
