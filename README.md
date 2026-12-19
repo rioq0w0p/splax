@@ -1,4 +1,4 @@
-# Splash (35B-Optimized Fork)
+# Splax (Splash 35B-Optimized Fork)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Upstream](https://img.shields.io/badge/upstream-incoai%2Fsplash%20v1.8.1-informational.svg)](https://github.com/incoai/splash/tree/1.8.1)
@@ -102,8 +102,8 @@ Apple M5 Max 上での 35B-A3B クラスモデル（DFlash2 投機デコード +
 #### 1. ビルドと Python 環境セットアップ
 
 ```bash
-git clone <your-fork-url>
-cd <repo-dir>
+git clone https://github.com/rioq0w0p/splax.git
+cd splax
 
 # Metal カーネル (.metallib) とネイティブエンジン (build/splash) をビルド
 make -j$(sysctl -n hw.ncpu)
