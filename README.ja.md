@@ -17,16 +17,19 @@
 
 本フォークは、`incoai/splash` v1.8.1 の DFlash2 投機デコード・Metal 4 カーネル・自動メモリ管理を活かしつつ、以下の 4 つの独自最適化（すべて環境変数で安全にオン／オフ可能、デフォルト挙動は upstream 互換）およびフォアグラウンド優先スケジューラ調整を追加しています。
 
-### M5 Max 実測ベンチマーク（35B-A3B クラス）
+### ベンチマーク比較（35B-A3B クラス / Apple Silicon）
 
-Apple M5 Max 上での 35B-A3B クラスモデル（DFlash2 投機デコード + 本フォーク最適化有効時）の実測デコード速度は以下の通りです。
+無改造の `llama.cpp`、デフォルトの公式 `incoai/splash`（[公式 Splash README](https://github.com/incoai/splash) および [Splash Releases](https://github.com/incoai/splash/releases) 公表値）、および本フォーク（**Splax**）の目安比較です。
 
-| 項目 | 実測スループット | 備考 |
-| --- | ---: | --- |
-| 通常ワークロード（対話・コーディング・日本語出力） | **205〜368 tok/s** | プロンプト種別・投機採択率・コンテキスト長により変動 |
-| ピーク時（高採択率・クロスリクエスト一致時） | **最大 467 tok/s** | 構造化コード編集・反復パターンを含むターン等 |
+| エンジン | 環境・モデル（35B-A3B クラス） | Decode（生成） | Prefill（32K）/ キャッシュTTFT | 出典 |
+| --- | --- | ---: | ---: | --- |
+| **llama.cpp**（無改造・Metal） | M5 Pro (20-core) / M3 Max (40-core), UD-Q4_K_M | 66〜69 tok/s | — | [公式 Splash README](https://github.com/incoai/splash#gguf-against-llamacpp) |
+| **Splash**（公式デフォルト・GGUF） | M5 Pro (20-core) / M3 Max (40-core), UD-Q4_K_M | 175〜209 tok/s | — | [公式 Splash README](https://github.com/incoai/splash#gguf-against-llamacpp) |
+| **Splash**（公式デフォルト・MLX 4-bit） | M5 Pro (16-core), Qwen3.6-35B-A3B | 210 tok/s | **2,011 tok/s** / **123 ms**（32Kキャッシュ） | [公式 Splash README](https://github.com/incoai/splash#performance) |
+| **Splash**（公式デフォルト・v1.8.2） | M5 Max (36 GB), Qwen4-35B-A3B MLX 4-bit | 平均 256 tok/s | Metal 4 + ANE Prefill 対応 | [Splash Releases](https://github.com/incoai/splash/releases) |
+| **Splax（本フォーク）** | M5 Max, 35B-A3B + DFlash2 + 4独自最適化 | **205〜368 tok/s**（ピーク **467 tok/s**） | Metal 4 + ANE Prefill 継承 + 並行Prefill時の対話遅延抑制（`SPLASH_FOREGROUND_DECODE_GAP_MS`） | M5 Max 本番実測 |
 
-> 実測値はハードウェア構成（GPU コア数・ユニファイドメモリ帯域・電力モード）、量子化形式、コンテキスト長、リクエスト内容に依存します。
+> 注：各行は測定ハードウェア・量子化・プロンプト条件が異なる参考比較です。実測値は GPU コア数・ユニファイドメモリ帯域・電力モード・コンテキスト長・投機採択率により変動します。
 
 ### 4 つの独自最適化
 

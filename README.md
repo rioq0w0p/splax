@@ -16,16 +16,19 @@
 
 This fork builds on [**incoai/splash** v1.8.1](https://github.com/incoai/splash/tree/1.8.1) (DFlash 2 speculative decoding, specialized Metal 4 kernels, automatic memory planning) and adds four opt-in optimizations plus foreground decode-gap scheduler tuning, keeping upstream behavior intact by default.
 
-### Apple M5 Max Benchmark Measurements (35B-A3B Class)
+### Benchmarks & Comparison (35B-A3B Class on Apple Silicon)
 
-Measured decode throughput on Apple M5 Max with 35B-A3B class models using DFlash 2 speculative decoding and this fork's optimizations enabled:
+Comparison against unmodified `llama.cpp` and upstream `incoai/splash` (upstream reference figures from the [official Splash README](https://github.com/incoai/splash) and [Splash Releases](https://github.com/incoai/splash/releases)):
 
-| Workload | Measured Throughput | Notes |
-| --- | ---: | --- |
-| Typical workloads (chat, coding, Japanese prose) | **205–368 tok/s** | Varies by prompt, acceptance rate, and context length |
-| Peak (high acceptance / cross-request lookup hits) | **up to 467 tok/s** | Repetitive code edits and multi-turn patterns |
+| Engine | Hardware / Model (35B-A3B) | Decode | Prefill (32K) / Cached TTFT | Source |
+| --- | --- | ---: | ---: | --- |
+| **llama.cpp** (unmodified, Metal) | M5 Pro (20-core) / M3 Max (40-core), UD-Q4_K_M | 66–69 tok/s | — | [Upstream Splash README](https://github.com/incoai/splash#gguf-against-llamacpp) |
+| **Splash** (default upstream, GGUF) | M5 Pro (20-core) / M3 Max (40-core), UD-Q4_K_M | 175–209 tok/s | — | [Upstream Splash README](https://github.com/incoai/splash#gguf-against-llamacpp) |
+| **Splash** (default upstream, MLX 4-bit) | M5 Pro (16-core), Qwen3.6-35B-A3B | 210 tok/s | **2,011 tok/s** / **123 ms** cached TTFT | [Upstream Splash README](https://github.com/incoai/splash#performance) |
+| **Splash** (default upstream, v1.8.2) | M5 Max (36 GB), Qwen4-35B-A3B MLX 4-bit | 256 tok/s avg | Inherits Metal 4 + ANE prefill | [Splash Releases](https://github.com/incoai/splash/releases) |
+| **Splax (this fork)** | M5 Max, 35B-A3B + DFlash 2 + 4 optimizations | **205–368 tok/s** (peak **467 tok/s**) | Inherits Metal 4 + ANE prefill + foreground prefill clamping (`SPLASH_FOREGROUND_DECODE_GAP_MS`) | Live M5 Max measurements |
 
-> Actual throughput depends on GPU core count, unified memory bandwidth, power mode, weight quantization, context length, and workload characteristics.
+> Note: Rows come from different hardware tiers, quantizations, and prompt mixes and are shown for orientation rather than a single-harness A/B test. Actual throughput depends on GPU core count, unified memory bandwidth, power mode, context length, and acceptance rate.
 
 ### Four Custom Optimizations
 
