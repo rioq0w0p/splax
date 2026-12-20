@@ -316,20 +316,30 @@ inline void splash_attention_chunk_split(
   };
 
   constexpr auto qk_descriptor = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto qk_slice_first_descriptor =
+      matmul2d_descriptor(M, N, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto qk_slice_acc_descriptor =
+      matmul2d_descriptor(M, N, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   constexpr auto pv_descriptor =
       matmul2d_descriptor(M, 32, N, false, !IsNvfp4, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_descriptor, execution_simdgroup> qk;
+  matmul2d<qk_slice_first_descriptor, execution_simdgroup> qk_slice_first;
+  matmul2d<qk_slice_acc_descriptor, execution_simdgroup> qk_slice_acc;
   matmul2d<pv_descriptor, execution_simdgroup> pv;
   using StageKeyPtr = conditional_t<IsNvfp4, threadgroup bfloat *, device CacheElement *>;
+  threadgroup bfloat *sg_nvfp4_stage = IsNvfp4 ? (nvfp4_stage + simd_group * (N * 32)) : nullptr;
   const auto key_tokens = [](StageKeyPtr keys) __attribute__((always_inline)) {
     return tensor(keys, extents<int, D, N>(), array<int, 2>{1, D});
+  };
+  const auto key_slice_tokens = [](threadgroup bfloat *keys) __attribute__((always_inline)) {
+    return tensor(keys, extents<int, 32, N>(), array<int, 2>{1, 32});
   };
   const auto page_weights = [](threadgroup half *weights) __attribute__((always_inline)) {
     return tensor(weights, extents<int, N, M>(), array<int, 2>{1, N});
   };
   const auto value_columns = [](StageKeyPtr values) __attribute__((always_inline)) {
     if constexpr (IsNvfp4)
-      return tensor(values, extents<int, 32, N>(), array<int, 2>{1, D});
+      return tensor(values, extents<int, 32, N>(), array<int, 2>{1, 32});
     else
       return tensor(values, extents<int, N, 32>(), array<int, 2>{1, N});
   };
@@ -417,29 +427,24 @@ inline void splash_attention_chunk_split(
   // every row, and raises nothing. With every step the general one a chunk took
   // 1.4% longer on average on a 16-core M5 Pro (1 to 2,048 rows of the 35B's
   // shape), at most 4%.
-  const auto expand_nvfp4_chunk_page = [&](device const uchar *codes, device const uchar *scales,
-                                           threadgroup bfloat *dst) __attribute__((always_inline)) {
+  // Each simdgroup owns an N x 32 slice of nvfp4_stage (Pages * N * 32 == N * D), expanding one 32-dim
+  // pair of scale blocks across all N = 32 tokens in parallel (1 token per lane) with simdgroup_barrier alone.
+  const auto expand_nvfp4_slice = [&](device const uchar *codes, device const uchar *scales,
+                                      uint slice_idx, threadgroup bfloat *dst) __attribute__((always_inline)) {
     constexpr uint ScaleBlock = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
-    constexpr uint RowPairs = D / (2 * ScaleBlock);
     constexpr uint TokenData = D / 2;
     constexpr uint TokenScale = D / ScaleBlock;
-    constexpr uint TotalPairs = N * RowPairs;
-    constexpr uint Threads = Pages * 32;
-    for (uint p = thread_index; p < TotalPairs; p += Threads) {
-      const uint token = p / RowPairs;
-      const uint pair_in_row = p % RowPairs;
-      const uint4 packed = reinterpret_cast<device const uint4 *>(codes + ulong(token) * TokenData)[pair_in_row];
-      const ushort scale_pair =
-          reinterpret_cast<device const ushort *>(scales + ulong(token) * TokenScale)[pair_in_row];
-      uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
-      splash_nvfp4_expand(packed.xy, scale_pair & 0xFFu, low0, high0);
-      splash_nvfp4_expand(packed.zw, scale_pair >> 8, low1, high1);
-      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(dst + token * D) + 4 * pair_in_row;
-      target[0] = low0;
-      target[1] = high0;
-      target[2] = low1;
-      target[3] = high1;
-    }
+    const uint4 packed = reinterpret_cast<device const uint4 *>(codes + ulong(lane) * TokenData)[slice_idx];
+    const ushort scale_pair =
+        reinterpret_cast<device const ushort *>(scales + ulong(lane) * TokenScale)[slice_idx];
+    uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
+    splash_nvfp4_expand(packed.xy, scale_pair & 0xFFu, low0, high0);
+    splash_nvfp4_expand(packed.zw, scale_pair >> 8, low1, high1);
+    threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(dst + lane * 32);
+    target[0] = low0;
+    target[1] = high0;
+    target[2] = low1;
+    target[3] = high1;
   };
   const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
     constexpr bool General = decltype(general)::value;
@@ -449,18 +454,39 @@ inline void splash_attention_chunk_split(
     auto scores = qk.template get_destination_cooperative_tensor<
         decltype(query_rows), decltype(key_tokens(static_cast<StageKeyPtr>(nullptr))), Score>();
     if constexpr (IsNvfp4) {
+      if (held) {
+        const SplashKvPageTensors<CacheElement> pt = addressing.page(page_table[page]);
+        constexpr uint ScaleBlock = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
+        constexpr uint TokenData = D / 2;
+        constexpr uint TokenScale = D / ScaleBlock;
+        device const uint4 *k_codes = reinterpret_cast<device const uint4 *>(pt.keys + ulong(lane) * TokenData);
+        device const ushort *k_scales = reinterpret_cast<device const ushort *>(pt.key_scales + ulong(lane) * TokenScale);
+        auto keys = key_slice_tokens(sg_nvfp4_stage);
+        uint4 next_packed = k_codes[0];
+        ushort next_scale = k_scales[0];
 #pragma unroll
-      for (ushort p = 0; p < Pages; ++p) {
-        if (General && first + p >= page_end)
-          break;
-        const SplashKvPageTensors<CacheElement> pt = addressing.page(page_table[first + p]);
-        expand_nvfp4_chunk_page(pt.keys, pt.key_scales, nvfp4_stage);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd_group == p) {
-          auto keys = key_tokens(nvfp4_stage);
-          qk.run(query_rows, keys, scores);
+        for (uint ds = 0; ds < D / 32; ++ds) {
+          uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
+          splash_nvfp4_expand(next_packed.xy, next_scale & 0xFFu, low0, high0);
+          splash_nvfp4_expand(next_packed.zw, next_scale >> 8, low1, high1);
+          if (ds + 1 < D / 32) {
+            next_packed = k_codes[ds + 1];
+            next_scale = k_scales[ds + 1];
+          }
+          threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(sg_nvfp4_stage + lane * 32);
+          target[0] = low0;
+          target[1] = high0;
+          target[2] = low1;
+          target[3] = high1;
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          auto q_slice = tensor(scored + ds * 32, extents<int, 32, M>(), array<int, 2>{1, D});
+          if (ds == 0)
+            qk_slice_first.run(q_slice, keys, scores);
+          else
+            qk_slice_acc.run(q_slice, keys, scores);
+          if (ds + 1 < D / 32)
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
     } else if (held) {
       tensors = addressing.page(page_table[page]);
@@ -589,11 +615,11 @@ inline void splash_attention_chunk_split(
       auto weights = page_weights(scratch.weights + p * M * N);
       if constexpr (IsNvfp4) {
         const SplashKvPageTensors<CacheElement> pt = addressing.page(page_table[first + p]);
-        expand_nvfp4_chunk_page(pt.values, pt.value_scales, nvfp4_stage);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto values = value_columns(nvfp4_stage + simd_group * 32);
+        expand_nvfp4_slice(pt.values, pt.value_scales, simd_group, sg_nvfp4_stage);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto values = value_columns(sg_nvfp4_stage);
         pv.run(weights, values, running);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
       } else {
         auto values = value_columns(addressing.page(page_table[first + p]).values + simd_group * 32 * N);
         pv.run(weights, values, running);
