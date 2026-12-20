@@ -27,14 +27,24 @@
 3. **文脈認識型の日本語出力ガード（`SPLASH_JA_GUARD=1`）**
    - オプトインで日本語会話中の簡体字・英語混入を抑止しつつ、コードブロックや明示的な引用は保護。
 
-### Muse Glimmer 1.5（30B）実測ベンチマーク（M5 Max 40コア GPU / 64 GiB）
+### Muse Glimmer 1.5（30B）実測ベンチマーク（Apple M5 Max）
 
-#### 1. 公式 4bit QAD（`INT4-Q4_K`）vs 6bit PTQ（`UD-Q6_K_XL`）
+#### 1. Splax / Splash vs Meta 公式 `muse-inference` vs Plain GGUF（DFlash-2 なし）
 
-| モデル | 量子化 | Decode 速度比 | メモリ・スワップ影響（64 GiB） | 品質（3タスク評価） |
-| :--- | :--- | ---: | ---: | :--- |
-| **`INT4-Q4_K`（推奨）** | 公式 QAD 4bit | **1.53×** | **追加スワップ 0 MB** | 3/3 同等 |
-| `UD-Q6_K_XL` | PTQ 6bit | 1.00× | +2.18 GB スワップ | 3/3 同等 |
+**Apple M5 Max（40コア GPU / 64 GiB）** で `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`＋Metal DFlash-2（16-row tree 検証）を実測し、Meta 公式の M5 Max 公称値（[Meta Research Blog](https://research.meta.ai/blog/muse-glimmer-1-5)）および同 GGUF の DFlash-2 オフ実行（`--plain 1`、非投機的な標準 `llama.cpp` 相当の dense 30B Q4_K メモリ帯域律速ベースライン）と比較した結果です。
+
+| ランタイム / 条件 | 短文 Decode | 8K 文脈 Decode | ピークメモリ | Meta 公式比 |
+| :--- | ---: | ---: | ---: | ---: |
+| **Splax（`INT4-Q4_K` + DFlash-2、英語コード Greedy）** | **146.8–161.3 tok/s** | **142.0 tok/s**（8K 要約） | **17.1–17.6 GiB** | **2.64–2.90×**（短文）/ **2.84×**（8K） |
+| **Splax（`INT4-Q4_K` + DFlash-2、構造化出力 Greedy）** | **184.1 tok/s** | — | **17.1–17.6 GiB** | **3.31×** |
+| **Splax（`INT4-Q4_K` + DFlash-2、Meta 推奨設定 `T=1.0`）** | **101.8 tok/s** | — | **17.1–17.6 GiB** | **1.83×** |
+| **Splax（`INT4-Q4_K` + DFlash-2、散文 A/B）** | **82.0 tok/s** | **91.7 tok/s** | **17.1–17.6 GiB** | **1.48×**（短文）/ **1.83×**（8K） |
+| **Splax（`INT4-Q4_K` + DFlash-2、日本語技術解説 Greedy）** | **57.8–61.6 tok/s** | — | **17.1–17.6 GiB** | **1.04–1.11×** |
+| **Meta 公式 `muse-inference`**（ExecuTorch / Helion, QAD INT4） | 55.6 tok/s（128 tok） | 50.0 tok/s（8K） | ~22.1 GiB（+2.5–3.5 GiB バッファ） | 1.00× |
+| **Plain GGUF（DFlash-2 なし）**（`--plain 1`、`llama.cpp` 相当の標準 Q4_K） | 31.98 tok/s（256 tok） | 31.08 tok/s（8K） | ~17 GiB | 0.58×（短文）/ 0.62×（8K） |
+
+- **なぜここまで差がつくのか**: dense 30B Q4_K は 1 トークンずつの通常デコードだとメモリ帯域律速で ~31–32 tok/s（`30.74 ms/step`）に張り付きます。Splash/Splax の 16-row Metal tree 検証（`gguf_matrix_*_m16`）は重み読み込みを 16 候補で償却するため、5層 DFlash-2 ドラフト込みでも 1 サイクルのコスト増は **+25%**（`30.74 ms` → `38.41 ms`）に抑えつつ **3.1–7.1 tok/cycle** を受理します（Plain GGUF 比 **2.6–5.0×**、Meta 公式比 **1.5–3.3×**）。
+- **上流参考値**: [`incoai/splash` v1.9.0](https://github.com/incoai/splash/tree/1.9.0) では 32 コア M5 Max でコード生成 **142 tok/s** / Prefill **1,181 tok/s** を記録しています。
 
 #### 2. 実運用での速度・ツール呼出レスポンス（`INT4-Q4_K`）
 

@@ -27,16 +27,26 @@ Built on [**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0)
 3. **Context-Aware Japanese Output Guard (`SPLASH_JA_GUARD=1`)**
    - Opt-in token-level guard that suppresses unwanted Simplified Chinese / English bleed in Japanese conversations while preserving code blocks and quoted terms.
 
-### Muse Glimmer 1.5 (30B) Benchmarks on Apple M5 Max (40-core GPU, 64 GiB)
+### Muse Glimmer 1.5 (30B) Benchmarks on Apple M5 Max
 
-#### 1. Official 4-bit QAD (`INT4-Q4_K`) vs 6-bit PTQ (`UD-Q6_K_XL`)
+#### 1. Splax / Splash vs Meta Official `muse-inference` vs Plain GGUF (No DFlash-2)
 
-| Variant | Quantization | Relative Decode Speed | Memory / Swap Impact (64 GiB) | Quality (3-task eval) |
-| :--- | :--- | ---: | ---: | :--- |
-| **`INT4-Q4_K` (Recommended)** | Official QAD 4-bit | **1.53×** | **0 MB extra swap** | 3/3 parity |
-| `UD-Q6_K_XL` | PTQ 6-bit | 1.00× | +2.18 GB swap | 3/3 parity |
+Measured on **Apple M5 Max (40-core GPU, 64 GiB)** with `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + 16-row Metal DFlash-2 tree verification, compared against Meta's published M5 Max numbers ([Meta Research Blog](https://research.meta.ai/blog/muse-glimmer-1-5)) and the same GGUF without DFlash-2 (`--plain 1`, representative of standard memory-bandwidth-bound dense 30B Q4_K GGUF / `llama.cpp` execution without DFlash-2).
 
-#### 2. Real-World Speed & Tool-Calling Responsiveness (`INT4-Q4_K`)
+| Runtime / Configuration | Short-Context Decode | 8K-Context Decode | Peak Memory | Relative to Meta Official |
+| :--- | ---: | ---: | ---: | ---: |
+| **Splax (`INT4-Q4_K` + DFlash-2, EN coding greedy)** | **146.8–161.3 tok/s** | **142.0 tok/s** (8K summary) | **17.1–17.6 GiB** | **2.64–2.90×** (short) / **2.84×** (8K) |
+| **Splax (`INT4-Q4_K` + DFlash-2, structured greedy)** | **184.1 tok/s** | — | **17.1–17.6 GiB** | **3.31×** |
+| **Splax (`INT4-Q4_K` + DFlash-2, Meta sampling `T=1.0`)** | **101.8 tok/s** | — | **17.1–17.6 GiB** | **1.83×** |
+| **Splax (`INT4-Q4_K` + DFlash-2, prose A/B)** | **82.0 tok/s** | **91.7 tok/s** | **17.1–17.6 GiB** | **1.48×** (short) / **1.83×** (8K) |
+| **Splax (`INT4-Q4_K` + DFlash-2, JA tech greedy)** | **57.8–61.6 tok/s** | — | **17.1–17.6 GiB** | **1.04–1.11×** |
+| **Meta Official `muse-inference`** (ExecuTorch / Helion, QAD INT4) | 55.6 tok/s (128 tok) | 50.0 tok/s (8K) | ~22.1 GiB (+2.5–3.5 GiB runtime) | 1.00× |
+| **Plain GGUF without DFlash-2** (`--plain 1`, `llama.cpp`-class dense Q4_K) | 31.98 tok/s (256 tok) | 31.08 tok/s (8K) | ~17 GiB | 0.58× (short) / 0.62× (8K) |
+
+- **Why the gap is so large**: Dense 30B Q4_K is memory-bandwidth-bound at ~31–32 tok/s when decoding 1 token per pass (`30.74 ms/step`). Splash/Splax's 16-row Metal tree verification (`gguf_matrix_*_m16`) amortizes weight reads across 16 candidate tokens — raising cycle time only +25% (`30.74 ms` → `38.41 ms` including the 5-layer DFlash-2 draft) while accepting **3.1–7.1 tokens/cycle** (**2.6–5.0×** faster than plain GGUF, and **1.5–3.3×** faster than Meta's official `muse-inference`).
+- **Upstream reference**: [`incoai/splash` v1.9.0](https://github.com/incoai/splash/tree/1.9.0) reports **142 tok/s** coding decode and **1,181 tok/s** prefill on a 32-core M5 Max.
+
+#### 2. Real-World Responsiveness & Agent Tool Calling (`INT4-Q4_K`)
 
 | Workload | Result | Notes |
 | :--- | :--- | :--- |
