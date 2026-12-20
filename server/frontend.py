@@ -16,6 +16,7 @@ from jinja2 import TemplateError
 
 from . import images as image_input
 from . import protocol as wire
+from . import ja_guard
 from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
@@ -337,6 +338,21 @@ class Frontend:
                 raise ValueError(f"invalid sampling default {name}={value!r}")
         self.request_timeout = request_timeout
         self.constraint_factory = constraint_factory
+        self.ja_guard = (
+            ja_guard.JapaneseGuardTable(
+                tokenizer,
+                constraint_factory.ready,
+                think_end_id=chat_format.think_end_id,
+            )
+            if (constraint_factory is not None and ja_guard.enabled_by_env())
+            else None
+        )
+        if self.ja_guard is not None:
+            print_status(
+                f'ja-guard enabled ({self.ja_guard.build_ms:.0f} ms, '
+                f'cjk_ban={self.ja_guard.banned_cjk_cnt}, '
+                f'en_prose_ban={self.ja_guard.banned_en_cnt})'
+            )
         self.max_image_pixels = max_image_pixels
         # The served family's: how its tower takes an image.
         self.images = image_input.ImageCache(image_format.prepare)
@@ -1386,6 +1402,12 @@ class Frontend:
                 constraint.commit(
                     self._tokenize(begun, add_special_tokens=False)["input_ids"]
                 )
+        if self.ja_guard is not None and not options.ignore_eos:
+            constraint = self.ja_guard.create(
+                prompt.messages,
+                thinking=thinking,
+                inner_constraint=constraint,
+            )
         remaining_request_time(deadline)
         tools_signature = None
         if tools:
