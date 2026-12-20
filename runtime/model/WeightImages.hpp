@@ -92,7 +92,13 @@ public:
   // and starts writing it on a thread of its own.
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
   // Synchronously restores and populates every released image (used by --vision-dynamic).
+  // The no-argument overload is for callers already inside a governed allocation transaction.
+  void restoreSync();
   void restoreSync(const metal::AllocationAdmission &admit);
+  // Total logical bytes across loaded images (resident or released).
+  [[nodiscard]] uint64_t totalBytes() const noexcept;
+  // Currently resident Metal allocated bytes across loaded images (0 while released).
+  [[nodiscard]] uint64_t allocatedBytes() const noexcept;
   [[nodiscard]] bool writing() const noexcept override;
   // The writes restore() starts from then on call `notifier` on their thread
   // as they end.

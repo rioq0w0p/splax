@@ -96,6 +96,27 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
   return !released_;
 }
 
+void WeightImages::restoreSync() {
+  restoreSync([](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
+    allocate();
+    return {};
+  });
+}
+
+uint64_t WeightImages::totalBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const Image &image : images_)
+    bytes += image.buffer.sizeBytes();
+  return bytes;
+}
+
+uint64_t WeightImages::allocatedBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const Image &image : images_)
+    bytes += image.buffer.allocatedBytes();
+  return bytes;
+}
+
 void WeightImages::restoreSync(const metal::AllocationAdmission &admit) {
   if (!released_) return;
   if (writing()) throw std::logic_error("weights restored while an image is being written");

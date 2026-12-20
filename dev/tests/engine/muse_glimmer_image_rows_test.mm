@@ -233,15 +233,18 @@ public:
   Harness(metal::MetalBackend &backend, model::LoadedModel &model)
       : backend_(backend), model_(model), operators_(backend.capabilities(), ops::Int8Activations::Off),
         governor_(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
-        claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})) {
+        claimId_(governor_.ledger().open({.cls = ClaimClass::Floor})) {
     const kv::Layout layout = model.targetKvLayout(kv::Format::BFloat16);
     const uint32_t extent = layout.maximumExtentPages();
     lanePages_ = (kPromptRows + 2 * kv::kPageTokens - 1) / kv::kPageTokens;
     const uint32_t pageCount = (lanePages_ * layout.blockPages() + extent - 1) / extent * extent;
     for (uint32_t table = 0; table + 1 < layout.blockPages(); ++table) windowOffsets_.push_back((table + 1) * lanePages_);
     pages_ = std::make_unique<kv::PageStorage>(backend, governor_.allocationAdmission(), layout, pageCount, extent);
-    for (uint32_t index = 0; index < pageCount / extent; ++index)
-      require(static_cast<bool>(pages_->allocateExtent(index)), "could not allocate the KV extents");
+    {
+      const MemoryGovernor::Scope scope(governor_, claimId_);
+      for (uint32_t index = 0; index < pageCount / extent; ++index)
+        require(static_cast<bool>(pages_->allocateExtent(index)), "could not allocate the KV extents");
+    }
     states_ = std::make_unique<model::QwenStateStorage>(backend, governor_.allocationAdmission(),
                                                         model.stateLayout(ops::GdnStateFormat::Float32), nullptr);
     pageTable_.resize(lanePages_);
@@ -258,7 +261,12 @@ public:
     request.images = {kImage};
     request.imagePixels.assign(pixels.begin(), pixels.end());
     request.maxNewTokens = 1;
-    executor.beginColdRequest(request.modelView(), 0);
+    // Mirror Engine::admit -> Engine::allocate: MemoryGovernor::Scope is active
+    // ONLY during request activation, never during prefill submission/execution.
+    {
+      const MemoryGovernor::Scope scope(governor_, claimId_);
+      executor.beginColdRequest(request.modelView(), 0);
+    }
     std::vector<Command> ran;
     uint32_t offset = 0;
     for (const uint32_t count : commands) {
@@ -282,6 +290,190 @@ public:
     return ran;
   }
 
+  void verifyDynamicGovernorLifecycle(std::span<const uint32_t> prompt, std::span<const uint8_t> pixels) {
+    require(model_.visionImages != nullptr, "verifyDynamicGovernorLifecycle requires --vision-dynamic model");
+    model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
+    model::Runtime executor(context);
+
+    const auto findVisionWeightsPool = [&]() -> model::ElasticPool * {
+      for (model::ElasticPool *pool : executor.pools()) {
+        if (pool && pool->state().name == "vision_weights")
+          return pool;
+      }
+      return nullptr;
+    };
+    model::ElasticPool *weightsPool = findVisionWeightsPool();
+    require(weightsPool != nullptr, "--vision-dynamic must register vision_weights ElasticPool");
+    require(weightsPool->state().currentBytes == 0 && weightsPool->state().floorBytes == 0,
+            "vision_weights pool must report 0 bytes at idle");
+
+    // 1. Allocating outside a MemoryGovernor::Scope must be caught by the governor guard.
+    {
+      EngineRequest unguarded;
+      unguarded.id = ++id_;
+      unguarded.prompt.assign(prompt.begin(), prompt.end());
+      unguarded.images = {kImage};
+      unguarded.imagePixels.assign(pixels.begin(), pixels.end());
+      unguarded.maxNewTokens = 1;
+      bool caughtScopeError = false;
+      try {
+        static_cast<void>(executor.begin(unguarded.modelView()));
+      } catch (const std::logic_error &error) {
+        caughtScopeError =
+            std::string_view(error.what()).find("outside a claim's scope") != std::string_view::npos;
+      }
+      require(caughtScopeError, "begin() outside MemoryGovernor::Scope must trigger claim-scope guard");
+      require(model_.visionImages->released() && model_.visionImages->allocatedBytes() == 0,
+              "failed begin() outside claim scope must leave dynamic vision weights released");
+    }
+
+    // 2. Cancelling/ending a request before prefill must release vision weights back to 0 bytes.
+    {
+      EngineRequest cancelled;
+      cancelled.id = ++id_;
+      cancelled.prompt.assign(prompt.begin(), prompt.end());
+      cancelled.images = {kImage};
+      cancelled.imagePixels.assign(pixels.begin(), pixels.end());
+      cancelled.maxNewTokens = 1;
+      {
+        const MemoryGovernor::Scope scope(governor_, claimId_);
+        executor.beginColdRequest(cancelled.modelView(), 0);
+      }
+      require(!model_.visionImages->released() &&
+                  model_.visionImages->allocatedBytes() == model_.vision.dynamicImageBytes,
+              "activate() inside claim scope must restore dynamic vision weights");
+      require(weightsPool->state().currentBytes == model_.vision.dynamicImageBytes &&
+                  weightsPool->state().floorBytes == model_.vision.dynamicImageBytes,
+              "vision_weights pool must report resident floor while image awaits encode");
+      executor.end(cancelled.id);
+      require(model_.visionImages->released() && model_.visionImages->allocatedBytes() == 0,
+              "end() before prefill must immediately release dynamic vision weights to 0 bytes");
+      require(weightsPool->state().currentBytes == 0 && weightsPool->state().floorBytes == 0,
+              "vision_weights pool must report 0 bytes after end()");
+    }
+
+    // 3. Tight MemoryGovernor budget refuses activation cleanly with 0 leaked vision bytes.
+    const uint64_t beforeTightBlock = backend_.memoryStats().allocatedBytes;
+    {
+      std::optional<MemoryGovernor> tightGov;
+      const metal::AllocationAdmission tightAdmit =
+          [&](uint64_t bytes, const std::function<void()> &allocate) {
+            return tightGov->allocationAdmission()(bytes, allocate);
+          };
+      model::QwenStateStorage tightStates(backend_, tightAdmit,
+                                          model_.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+      model::RuntimeContext tightCtx{backend_, model_, *pages_, tightStates, operators_};
+      model::Runtime tightExec(tightCtx);
+      const uint64_t beforeBegin = backend_.memoryStats().allocatedBytes;
+      // Leave positive room strictly smaller than dynamicImageBytes so governor refuses EngineBudget.
+      const uint64_t tightLimit = beforeBegin + model_.vision.dynamicImageBytes / 2;
+      tightGov.emplace(backend_, tightLimit, 1, 1, queryHostMemory, 0);
+      const ClaimId tightClaim = tightGov->ledger().open({.cls = ClaimClass::Floor});
+      EngineRequest tightReq;
+      tightReq.id = ++id_;
+      tightReq.prompt.assign(prompt.begin(), prompt.end());
+      tightReq.images = {kImage};
+      tightReq.imagePixels.assign(pixels.begin(), pixels.end());
+      tightReq.maxNewTokens = 1;
+      StateAdmission refused;
+      {
+        const MemoryGovernor::Scope scope(*tightGov, tightClaim);
+        refused = tightExec.begin(tightReq.modelView());
+      }
+      require(!refused.granted() && refused.failure == StateFailure::MemoryPressure &&
+                  refused.allocationFailure == metal::AllocationFailure::EngineBudget,
+              "tight governor must refuse --vision-dynamic activation with EngineBudget");
+      require(model_.visionImages->released() && model_.visionImages->allocatedBytes() == 0,
+              "governor-refused activation must leave dynamic vision weights released");
+      require(backend_.memoryStats().allocatedBytes == beforeBegin,
+              "governor-refused activation must not leak Metal bytes");
+    }
+    require(backend_.memoryStats().allocatedBytes == beforeTightBlock,
+            "tight governor test cleanup leaked Metal bytes");
+
+    // 4. Multi-image multi-chunk prompt: image 1 in chunk 1, image 2 in chunk 2.
+    // Vision weights stay resident across chunk 1 and release to 0 immediately after chunk 2,
+    // with NO MemoryGovernor::Scope active during either prefill chunk.
+    {
+      ImageSpan img1 = kImage;
+      img1.offset = 3;
+      img1.digestLo = 0x101u;
+      img1.digestHi = 0x202u;
+      ImageSpan img2 = kImage;
+      img2.offset = img1.end() + 4;
+      img2.digestLo = 0x303u;
+      img2.digestHi = 0x404u;
+      const uint32_t totalRows = img2.end() + 3;
+      const uint32_t chunk1 = img1.end() + 2;
+      const uint32_t chunk2 = totalRows - chunk1;
+      const uint32_t neededPages = (totalRows + 2 * kv::kPageTokens - 1) / kv::kPageTokens;
+      const kv::Layout layout = model_.targetKvLayout(kv::Format::BFloat16);
+      const uint32_t extent = layout.maximumExtentPages();
+      const uint32_t multiPageCount = (neededPages * layout.blockPages() + extent - 1) / extent * extent;
+      kv::PageStorage multiPages(backend_, governor_.allocationAdmission(), layout, multiPageCount, extent);
+      {
+        const MemoryGovernor::Scope scope(governor_, claimId_);
+        for (uint32_t idx = 0; idx < multiPageCount / extent; ++idx)
+          require(static_cast<bool>(multiPages.allocateExtent(idx)), "could not allocate multi-image KV extents");
+      }
+      std::vector<uint32_t> multiTable(neededPages);
+      std::iota(multiTable.begin(), multiTable.end(), 0u);
+      std::vector<std::vector<uint32_t>> multiWindowTables;
+      for (uint32_t t = 0; t + 1 < layout.blockPages(); ++t) {
+        std::vector<uint32_t> wt;
+        wt.reserve(neededPages);
+        for (const uint32_t p : multiTable) wt.push_back(p + (t + 1) * neededPages);
+        multiWindowTables.push_back(std::move(wt));
+      }
+
+      std::vector<uint32_t> multiPrompt(totalRows, 1u);
+      for (uint32_t i = 0; i < totalRows; ++i) multiPrompt[i] = 1u + (i % 7u);
+      std::vector<uint8_t> twoPixels;
+      twoPixels.reserve(pixels.size() * 2);
+      twoPixels.insert(twoPixels.end(), pixels.begin(), pixels.end());
+      twoPixels.insert(twoPixels.end(), pixels.begin(), pixels.end());
+
+      model::RuntimeContext multiCtx{backend_, model_, multiPages, *states_, operators_};
+      model::Runtime multiExec(multiCtx);
+      EngineRequest multiReq;
+      multiReq.id = ++id_;
+      multiReq.prompt = multiPrompt;
+      multiReq.images = {img1, img2};
+      multiReq.imagePixels = twoPixels;
+      multiReq.maxNewTokens = 1;
+      {
+        const MemoryGovernor::Scope scope(governor_, claimId_);
+        multiExec.beginColdRequest(multiReq.modelView(), 0);
+      }
+      require(!model_.visionImages->released(), "multi-image activate must restore vision weights");
+      // Chunk 1 (outside claim scope): encodes img1, img2 still awaits chunk 2 -> weights stay resident.
+      {
+        const BatchPlan plan{
+            .kind = WorkKind::Prefill, .items = {{multiReq.id, chunk1, 0}}, .decodeStage = DecodeStage::Regular};
+        ModelBatchItem item{multiReq.id, 0, chunk1, multiTable, 1};
+        item.windowTables = multiWindowTables;
+        item.inputTokens = std::span<const uint32_t>(multiPrompt).subspan(0, chunk1);
+        const std::vector<ModelStepResult> res = multiExec.prefill(plan, std::span(&item, 1));
+        require(res.size() == 1 && res[0].failure.empty(), "multi-image chunk 1 failed");
+        require(!model_.visionImages->released(),
+                "vision weights must stay resident between multi-chunk images");
+      }
+      // Chunk 2 (outside claim scope): encodes img2 -> weights release immediately back to 0.
+      {
+        const BatchPlan plan{
+            .kind = WorkKind::Prefill, .items = {{multiReq.id, chunk2, chunk1}}, .decodeStage = DecodeStage::Regular};
+        ModelBatchItem item{multiReq.id, chunk1, chunk2, multiTable, 1};
+        item.windowTables = multiWindowTables;
+        item.inputTokens = std::span<const uint32_t>(multiPrompt).subspan(chunk1, chunk2);
+        const std::vector<ModelStepResult> res = multiExec.prefill(plan, std::span(&item, 1));
+        require(res.size() == 1 && res[0].failure.empty(), "multi-image chunk 2 failed");
+        require(model_.visionImages->released() && model_.visionImages->allocatedBytes() == 0,
+                "vision weights must release immediately to 0 bytes after final image chunk");
+      }
+      multiExec.end(multiReq.id);
+    }
+  }
+
 private:
   ModelBatchItem windowed(ModelBatchItem item) {
     std::vector<std::vector<uint32_t>> &tables = windowTables_.emplace_back();
@@ -297,7 +489,7 @@ private:
   model::LoadedModel &model_;
   ops::ExecutionPlans operators_;
   MemoryGovernor governor_;
-  MemoryGovernor::Scope claim_;
+  ClaimId claimId_;
   std::unique_ptr<kv::PageStorage> pages_;
   std::vector<uint32_t> windowOffsets_;
   std::deque<std::vector<std::vector<uint32_t>>> windowTables_;
@@ -446,6 +638,7 @@ int main(int argc, char **argv) {
         require(dynModel.visionImages->released(), "preparePipelines must not restore dynamic vision weights");
 
         Harness dynHarness(backend, dynModel);
+        dynHarness.verifyDynamicGovernorLifecycle(prompt, pixels);
         const std::array<std::vector<uint32_t>, 2> cmdSets{
             std::vector<uint32_t>{kPromptRows}, std::vector<uint32_t>{kSplitRow, kPromptRows - kSplitRow}};
         bool dynExact = true;

@@ -433,7 +433,6 @@ public:
   [[nodiscard]] PoolState stagingState() const noexcept;
   [[nodiscard]] uint64_t releaseStaging() noexcept;
   [[nodiscard]] metal::AllocationResult growStaging(const metal::AllocationAdmission &admit);
-  [[nodiscard]] const metal::AllocationAdmission &admission() const noexcept { return admitAllocation_; }
   [[nodiscard]] CompositeStateLayout layout() const noexcept { return layout_; }
 
 private:

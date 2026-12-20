@@ -1715,7 +1715,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   report.targetWeightsBytes = model_.targetActualAllocatedBytes();
   report.draftWeightsBytes = model_.draft.actualAllocatedBytes;
   report.visionWeightsBytes = model_.visionImages
-                                  ? (model_.visionImages->released() ? 0 : model_.vision.dynamicImageBytes)
+                                  ? model_.visionImages->allocatedBytes()
                                   : model_.vision.actualAllocatedBytes;
   report.stateAllocatedBytes = modelMemory.stateActualAllocatedBytes;
   report.sharedPrefillBytes = modelMemory.sharedPrefillActualAllocatedBytes;

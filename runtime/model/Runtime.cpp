@@ -111,30 +111,6 @@ private:
   uint64_t weightReadBytes_ = 0;
 };
 
-// Restores dynamic vision tower weights (--vision-dynamic) before an image-encode
-// command and releases them as soon as that encode command completes (or on error).
-struct DynamicVisionLease final {
-  std::shared_ptr<WeightImages> images;
-  bool held = false;
-
-  DynamicVisionLease(std::shared_ptr<WeightImages> visionImages, const metal::AllocationAdmission &admit)
-      : images(std::move(visionImages)) {
-    if (images && images->released()) {
-      images->restoreSync(admit);
-      held = true;
-    }
-  }
-  DynamicVisionLease(const DynamicVisionLease &) = delete;
-  DynamicVisionLease &operator=(const DynamicVisionLease &) = delete;
-  void release() noexcept {
-    if (held && images && !images->released()) {
-      images->release();
-    }
-    held = false;
-  }
-  ~DynamicVisionLease() { release(); }
-};
-
 class DeferredMetalTicket final : public ModelBatchTicket {
 public:
   // Runs once the command has completed, and may add work of its own to its
@@ -742,6 +718,40 @@ struct Runtime::Impl {
     Impl &runtime_;
   };
 
+  // Dynamic vision tower weights (--vision-dynamic) as an elastic pool:
+  // restored inside activate()'s claim scope when an image awaits encoding,
+  // released immediately once idle, and reclaimable by the ledger whenever idle.
+  class VisionWeightsPool final : public ElasticPool {
+  public:
+    explicit VisionWeightsPool(Impl &runtime) noexcept : runtime_(runtime) {}
+    [[nodiscard]] PoolState state() const override {
+      const uint64_t bytes =
+          runtime_.model.visionImages ? runtime_.model.visionImages->allocatedBytes() : 0;
+      const bool idle = releasable();
+      return {.name = "vision_weights",
+              .floorBytes = idle ? 0 : bytes,
+              .currentBytes = bytes,
+              .capBytes = bytes,
+              .releaseUnitBytes = idle ? bytes : 0,
+              .rebuildOnly = true};
+    }
+    uint64_t release(uint64_t bytes) override {
+      if (!bytes || !releasable()) return 0;
+      const uint64_t weights = runtime_.model.visionImages->allocatedBytes();
+      runtime_.model.visionImages->release();
+      return weights;
+    }
+    metal::AllocationResult grow(const metal::AllocationAdmission &) override { return {}; }
+
+  private:
+    [[nodiscard]] bool releasable() const noexcept {
+      return runtime_.model.visionImages && !runtime_.model.visionImages->released() &&
+             !runtime_.backend.commandInFlight() && runtime_.visionIdle();
+    }
+
+    Impl &runtime_;
+  };
+
   // The embedding cache as an elastic pool: an entry nothing else holds is a
   // unit, the least recently used first, and the entries something else
   // holds are its floor.
@@ -785,6 +795,7 @@ struct Runtime::Impl {
   std::optional<HotBlocksPool> hotBlocksPool;
   StagingPool stagingPool{*this};
   VisionArenaPool visionPool{*this};
+  VisionWeightsPool visionWeightsPool{*this};
   EmbeddingsPool embeddingsPool{*this};
   std::vector<ElasticPool *> pools;
   // The step every decode cycle takes in place of the cycles' choice, each
@@ -971,6 +982,8 @@ struct Runtime::Impl {
     if (model.descriptor.hasVision()) {
       pools.push_back(&visionPool);
       pools.push_back(&embeddingsPool);
+      if (model.visionImages)
+        pools.push_back(&visionWeightsPool);
     }
     preparePolicyPipelines();
   }
@@ -1181,6 +1194,7 @@ struct Runtime::Impl {
         retain(image.rows);
     }
     entry.images.clear();
+    releaseVisionWeightsIfIdle();
   }
 
   // Whether the request has begun and holds its lane.
@@ -1240,8 +1254,10 @@ struct Runtime::Impl {
     std::shared_ptr<ops::ImageEncoder> previous;
     bool committed = false;
     ~VisionRollback() {
-      if (!committed)
+      if (!committed) {
         runtime.vision = std::move(previous);
+        runtime.releaseVisionWeightsIfIdle();
+      }
     }
   };
 
@@ -1311,9 +1327,25 @@ struct Runtime::Impl {
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
             ? ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
             : 0;
+    const uint64_t visionWeightBytes =
+        encodePatches && model.visionImages && model.visionImages->released()
+            ? model.visionImages->totalBytes()
+            : 0;
+    struct RestoreRollback final {
+      WeightImages *images = nullptr;
+      bool active = false;
+      ~RestoreRollback() {
+        if (active && images && !images->released())
+          images->release();
+      }
+    } visionWeightRollback{model.visionImages.get(), false};
     std::shared_ptr<ops::ImageEncoder> encoder;
     const uint8_t *pixels = request.imagePixels.data();
     const auto allocate = [&] {
+      if (visionWeightBytes) {
+        model.visionImages->restoreSync();
+        visionWeightRollback.active = true;
+      }
       if (encoderBytes) {
         encoder = ops::ImageEncoder::make(backend, model.vision.tensors, encodePatches);
       }
@@ -1332,12 +1364,13 @@ struct Runtime::Impl {
       }
     };
     StateAdmission admission = laneAdmission(
-        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes, allocate));
+        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + visionWeightBytes + bytes, allocate));
     if (!admission.granted()) {
       admission.held = std::make_shared<const Matched>(
           Matched{std::move(shared), encodePatches && !encoderBytes ? vision : nullptr});
       return admission;
     }
+    visionWeightRollback.active = false;
     if (encoder)
       vision = std::move(encoder);
     counters.imageEmbeddingReuses += shared.size();
@@ -1372,6 +1405,35 @@ struct Runtime::Impl {
     });
   }
 
+  // True when no image still needs dynamic vision weights after the current
+  // `encodes` command completes: no image awaits a future encode, and no
+  // request outside `encodingRequests` shares an unencoded image whose
+  // `encoding` flag could be rolled back on a non-finite chunk.
+  [[nodiscard]] bool visionWeightsIdleAfterEncode(std::span<const uint64_t> encodingRequests) const noexcept {
+    for (const auto &[_, weak] : imageRows) {
+      if (const std::shared_ptr<ImageRows> rows = weak.lock()) {
+        if (!rows->encoded && !rows->encoding)
+          return false;
+      }
+    }
+    for (const auto &[id, req] : requests) {
+      if (std::ranges::find(encodingRequests, id) != encodingRequests.end())
+        continue;
+      for (const ImageState &image : req.images) {
+        if (image.rows && !image.rows->encoded)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  void releaseVisionWeightsIfIdle() noexcept {
+    if (!model.visionImages || model.visionImages->released() || backend.commandInFlight())
+      return;
+    if (visionIdle())
+      model.visionImages->release();
+  }
+
   // Encodes in `encodes` every image whose rows first appear in this chunk
   // and overwrites the chunk's placeholder embedding rows, the item's from
   // row `rowBegin` of `hidden` on, with the image rows. Text-only requests
@@ -1395,6 +1457,8 @@ struct Runtime::Impl {
       if (!rows.encoded && !rows.encoding) {
         if (!vision)
           throw std::logic_error("image request has no vision encoder");
+        if (model.visionImages && model.visionImages->released())
+          throw std::logic_error("image request reached encode with dynamic vision weights released");
         vision->encode(encodes, image.span.grid(), rows.pixels, rows.embeddings);
         rows.encoding = true;
         ++counters.imageEncodes;
@@ -4075,6 +4139,7 @@ void Runtime::finishRestore(uint64_t requestId, uint32_t restoredPrefixLength,
       image.rows.reset();
     }
   }
+  impl_->releaseVisionWeightsIfIdle();
   entry.promptComplete = false;
   if (!entry.replayingGeneration) {
     entry.finalTargetHidden.clear();
@@ -4107,8 +4172,9 @@ Runtime::prefill(const BatchPlan &plan, std::span<const ModelBatchItem> items) {
 std::unique_ptr<ModelBatchTicket>
 Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                 std::function<void()> completion) {
-  // The staging of a request that left while another command ran.
+  // The staging and dynamic vision weights of requests that left while another command ran.
   impl_->releaseLeftStaging();
+  impl_->releaseVisionWeightsIfIdle();
   switch (plan.kind) {
   case WorkKind::Prefill:
     return prefillAsync(plan, items, std::move(completion));
@@ -4363,19 +4429,25 @@ Runtime::prefillAsync(const BatchPlan &plan,
         if (image.rows && image.rows->encoding)
           image.rows->encoding = false;
     }
+    impl->releaseVisionWeightsIfIdle();
     impl->counters.lastPrefillWallSeconds = timing.wallSeconds;
     impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
     impl->counters.lastPrefillGpuSeconds = timing.gpuSeconds;
     impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
     return results;
   };
-  std::shared_ptr<DynamicVisionLease> visionLease;
+  std::vector<uint64_t> encodingRequests;
   if (!encodes.empty() && impl_->model.visionImages) {
-    visionLease = std::make_shared<DynamicVisionLease>(impl_->model.visionImages, impl_->states.admission());
+    encodingRequests.reserve(items.size());
+    for (const ModelBatchItem &item : items)
+      encodingRequests.push_back(item.requestId);
   }
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
-                       completion, visionLease = std::move(visionLease)](const CommandTiming &) {
-    if (visionLease) visionLease->release();
+                       completion, encodingRequests = std::move(encodingRequests)](const CommandTiming &) {
+    if (!encodingRequests.empty() && impl->model.visionImages && !impl->model.visionImages->released() &&
+        !impl->backend.commandInFlight() && impl->visionWeightsIdleAfterEncode(encodingRequests)) {
+      impl->model.visionImages->release();
+    }
     return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
                         : impl->backend.submitCommandAsync(graph->command(), completion);
   };
