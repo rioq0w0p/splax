@@ -4,6 +4,7 @@
 
 # Splax — Apple Silicon 向け Muse Glimmer 1.5 最適化エンジン（Splash フォーク）
 
+[![Version](https://img.shields.io/badge/version-v2.0.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.0.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Upstream](https://img.shields.io/badge/upstream-incoai%2Fsplash%20v1.9.0-informational.svg)](https://github.com/incoai/splash/tree/1.9.0)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#ソースからのビルド)
@@ -12,11 +13,11 @@
 >
 > 本リポジトリは [**incoai/splash**](https://github.com/incoai/splash)（`v1.9.0`, commit `f3e5792c`, Apache License 2.0）をベースに、**Apple Silicon Mac で Muse Glimmer 1.5（30B）を最速・実用的に動かすこと**に焦点を当てた非公式の改変フォークです。上流ライセンスおよびサードパーティ帰属表記は [LICENSE](LICENSE)・[NOTICE](NOTICE)・[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) に保持しています。
 >
-> 旧 `v1.8.1` ベースの 35B フォークは [`v1.8.1-splax`](https://github.com/rioq0w0p/splax/tree/v1.8.1-splax) ブランチ・タグに残しています。
+> 旧 35B 向けフォーク（上流 `v1.8.1` ベース）はリリース [`v1.0.0`](https://github.com/rioq0w0p/splax/releases/tag/v1.0.0) として公開しています。
 
 ### Muse Glimmer 1.5 × Apple Silicon 向けの追加機能
 
-[**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0)（Muse Glimmer 1.5 テキスト・画像・動画・LoRA・thinking budget 対応、Neural Engine FFN split、Metal 4 カーネル、永続プレフィックスキャッシュ）に、以下を追加しています。
+[**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0)（Muse Glimmer 1.5 テキスト・画像・動画・LoRA・thinking budget 対応、Neural Engine FFN split、Metal 4 カーネル、永続プレフィックスキャッシュ）に、**Splax `v2.0.0`** では以下を追加しています。
 
 1. **Vision / Dense Metal カーネル最適化**
    - `vision_qkv_prepare` の `bfloat4` ベクトル化＋threadgroup キャッシュ RoPE

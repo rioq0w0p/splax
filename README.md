@@ -4,6 +4,7 @@
 
 # Splax — Muse Glimmer 1.5-Optimized Fork of Splash for Apple Silicon
 
+[![Version](https://img.shields.io/badge/version-v2.0.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.0.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Upstream](https://img.shields.io/badge/upstream-incoai%2Fsplash%20v1.9.0-informational.svg)](https://github.com/incoai/splash/tree/1.9.0)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#building-from-source)
@@ -12,11 +13,11 @@
 >
 > This repository is an unofficial modified fork based on [**incoai/splash**](https://github.com/incoai/splash) (`v1.9.0`, commit `f3e5792c`, Apache License 2.0), focused on making **Muse Glimmer 1.5 (30B)** as fast and practical as possible on Apple Silicon Macs. Upstream licenses and third-party attributions are preserved in [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 >
-> The earlier `v1.8.1`-based 35B fork is preserved at the [`v1.8.1-splax`](https://github.com/rioq0w0p/splax/tree/v1.8.1-splax) branch and tag.
+> The earlier 35B fork (based on upstream `v1.8.1`) is available as release [`v1.0.0`](https://github.com/rioq0w0p/splax/releases/tag/v1.0.0).
 
 ### Why Splax for Muse Glimmer 1.5 on Mac
 
-Built on [**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0) (Muse Glimmer 1.5 text/image/video/LoRA/thinking-budget support, Neural Engine FFN split, Metal 4 kernels, persistent prefix cache), **Splax `v1.9.0-splax`** adds:
+Built on [**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0) (Muse Glimmer 1.5 text/image/video/LoRA/thinking-budget support, Neural Engine FFN split, Metal 4 kernels, persistent prefix cache), **Splax `v2.0.0`** adds:
 
 1. **Vision & Dense Metal Kernel Optimizations**
    - Vectorized `vision_qkv_prepare` with `bfloat4` and threadgroup-cached RoPE
