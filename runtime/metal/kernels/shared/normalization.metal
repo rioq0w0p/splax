@@ -63,6 +63,53 @@ inline float rms_inverse_of(thread const T (&first)[kNormColumns],
   return rms_inverse_of_sums<8, Epsilon>(sum, width, reductions, tid, lane, sg);
 }
 
+constant constexpr uint kNormVecs = kNormColumns / 4;
+constant constexpr uint kNormChunk4 = kNormThreads * kNormVecs;
+
+// Vectorized 4-wide chunk loads and sums for wide rows (width > kNormStreamingWidth,
+// width % 4 == 0): 4x fewer load/store instructions and coalesced 8B/16B bursts
+// shared by norm_rms_row, add_norm_to_stream, and norm_rms_residual_rms_row so
+// the fused norm matches its two unfused steps within 1 ULP.
+template <class T>
+inline void load_norm_chunk4(device const T *row, uint width4, uint begin4,
+                             uint tid, thread vec<T, 4> (&x)[kNormVecs]) {
+  device const vec<T, 4> *row4 = reinterpret_cast<device const vec<T, 4> *>(row);
+#pragma unroll
+  for (uint i = 0; i < kNormVecs; ++i) {
+    const uint col4 = begin4 + tid + kNormThreads * i;
+    x[i] = col4 < width4 ? row4[col4] : vec<T, 4>(T(0.0f));
+  }
+}
+
+template <class T>
+inline float add_squares4(thread const vec<T, 4> (&x)[kNormVecs], float sum) {
+#pragma clang fp reassociate(off)
+#pragma unroll
+  for (uint i = 0; i < kNormVecs; ++i) {
+    const float4 v = float4(x[i]);
+    sum += v.x * v.x;
+    sum += v.y * v.y;
+    sum += v.z * v.z;
+    sum += v.w * v.w;
+  }
+  return sum;
+}
+
+template <class Epsilon = RmsEpsilon, class T>
+inline float rms_inverse_of4(thread const vec<T, 4> (&first)[kNormVecs],
+                             device const T *row, uint width,
+                             threadgroup float *reductions, uint tid, uint lane,
+                             uint sg) {
+  const uint width4 = width >> 2;
+  float sum = add_squares4(first, 0.0f);
+  for (uint begin4 = kNormChunk4; begin4 < width4; begin4 += kNormChunk4) {
+    vec<T, 4> x[kNormVecs];
+    load_norm_chunk4(row, width4, begin4, tid, x);
+    sum = add_squares4(x, sum);
+  }
+  return rms_inverse_of_sums<8, Epsilon>(sum, width, reductions, tid, lane, sg);
+}
+
 // A row's norm by pairs of each simdgroup's 64-column spans into its output
 // and its consumer's table (Table): norm_rms_table's streaming path, and the
 // fused norm's (norm_rms_residual_rms_row).
@@ -97,7 +144,30 @@ inline void norm_rms_row(device const In *input, device const W *weight,
           Out((float(input[row * width + column]) * inverse) * float(weight[column]));
     return;
   }
-  device const In *row_input = input + row * width;
+  device const In *row_input = input + ulong(row) * width;
+  if ((width & 3u) == 0u) {
+    const uint width4 = width >> 2;
+    vec<In, 4> x[kNormVecs];
+    vec<W, 4> w[kNormVecs];
+    load_norm_chunk4(row_input, width4, 0, thread_index, x);
+    load_norm_chunk4(weight, width4, 0, thread_index, w);
+    const float inverse_rms = rms_inverse_of4<Epsilon>(x, row_input, width, reductions,
+                                                       thread_index, lane, simd_group);
+    device vec<Out, 4> *out4 = reinterpret_cast<device vec<Out, 4> *>(output + ulong(row) * width);
+    for (uint begin4 = 0; begin4 < width4; begin4 += kNormChunk4) {
+      if (begin4) {
+        load_norm_chunk4(row_input, width4, begin4, thread_index, x);
+        load_norm_chunk4(weight, width4, begin4, thread_index, w);
+      }
+#pragma unroll
+      for (uint i = 0; i < kNormVecs; ++i) {
+        const uint col4 = begin4 + thread_index + kNormThreads * i;
+        if (col4 < width4)
+          out4[col4] = vec<Out, 4>((float4(x[i]) * inverse_rms) * float4(w[i]));
+      }
+    }
+    return;
+  }
   In x[kNormColumns];
   W w[kNormColumns];
   load_norm_chunk(row_input, width, 0, thread_index, x);
@@ -112,7 +182,7 @@ inline void norm_rms_row(device const In *input, device const W *weight,
     for (uint i = 0; i < kNormColumns; ++i) {
       const uint column = begin + thread_index + kNormThreads * i;
       if (column < width)
-        output[row * width + column] =
+        output[ulong(row) * width + column] =
             Out((float(x[i]) * inverse_rms) * float(w[i]));
     }
   }
@@ -175,12 +245,50 @@ inline float add_norm_to_stream(device const bfloat *row_values, device const W 
   return sum;
 }
 template <class W, class Epsilon>
+inline float add_norm_to_stream4(device const bfloat *row_values, device const W *weight, device float *row_stream,
+                                 uint width, uint thread_index, uint lane, uint simd_group,
+                                 threadgroup float *reductions, thread float4 (&r)[kNormVecs]) {
+#pragma clang fp reassociate(off)
+  const uint width4 = width >> 2;
+  bfloat4 x[kNormVecs];
+  vec<W, 4> w[kNormVecs];
+  load_norm_chunk4(row_values, width4, 0, thread_index, x);
+  load_norm_chunk4(weight, width4, 0, thread_index, w);
+  load_norm_chunk4(row_stream, width4, 0, thread_index, r);
+  const float inverse_rms = rms_inverse_of4<Epsilon>(x, row_values, width, reductions,
+                                                     thread_index, lane, simd_group);
+  device float4 *stream4 = reinterpret_cast<device float4 *>(row_stream);
+  float sum = 0.0f;
+  for (uint begin4 = 0; begin4 < width4; begin4 += kNormChunk4) {
+    if (begin4) {
+      load_norm_chunk4(row_values, width4, begin4, thread_index, x);
+      load_norm_chunk4(weight, width4, begin4, thread_index, w);
+      load_norm_chunk4(row_stream, width4, begin4, thread_index, r);
+    }
+#pragma unroll
+    for (uint i = 0; i < kNormVecs; ++i) {
+      r[i] = r[i] + (float4(x[i]) * inverse_rms) * float4(w[i]);
+      const uint col4 = begin4 + thread_index + kNormThreads * i;
+      if (col4 < width4)
+        stream4[col4] = r[i];
+    }
+    sum = add_squares4(r, sum);
+  }
+  return sum;
+}
+template <class W, class Epsilon>
 inline void norm_rms_residual_row(device const bfloat *rows, device const W *weight, device float *stream,
                                   uint width, uint row, uint thread_index, uint lane, uint simd_group,
                                   threadgroup float *reductions) {
+  if (width > kNormStreamingWidth && (width & 3u) == 0u) {
+    float4 r[kNormVecs];
+    static_cast<void>(add_norm_to_stream4<W, Epsilon>(rows + ulong(row) * width, weight, stream + ulong(row) * width,
+                                                      width, thread_index, lane, simd_group, reductions, r));
+    return;
+  }
   float r[kNormColumns];
-  static_cast<void>(add_norm_to_stream<W, Epsilon>(rows + row * width, weight, stream + row * width, width,
-                                                   thread_index, lane, simd_group, reductions, r));
+  static_cast<void>(add_norm_to_stream<W, Epsilon>(rows + ulong(row) * width, weight, stream + ulong(row) * width,
+                                                   width, thread_index, lane, simd_group, reductions, r));
 }
 #define NORM_RMS_RESIDUAL(Name, W, Epsilon) \
   kernel void Name(device const bfloat *rows [[buffer(0)]], \
@@ -215,6 +323,37 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
                                       threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
   device float *row_stream = stream + ulong(row) * width;
+  if (width > kNormStreamingWidth && (width & 3u) == 0u) {
+    const uint width4 = width >> 2;
+    float4 r[kNormVecs];
+    vec<W, 4> w[kNormVecs];
+    const float sum = add_norm_to_stream4<W, Post>(rows + ulong(row) * width, post, row_stream, width, tid, lane, sg,
+                                                   reductions, r);
+    if constexpr (metal::is_same<Table, NoTable>::value) {
+      if (width4 <= kNormChunk4)
+        load_norm_chunk4(next, width4, 0, tid, w);
+    }
+    const float inverse_next = rms_inverse_of_sums<8, Next>(sum, width, reductions + 8, tid, lane, sg);
+    if constexpr (metal::is_same<Table, NoTable>::value) {
+      device bfloat4 *out4 = reinterpret_cast<device bfloat4 *>(output + ulong(row) * width);
+      for (uint begin4 = 0; begin4 < width4; begin4 += kNormChunk4) {
+        if (width4 > kNormChunk4) {
+          load_norm_chunk4(row_stream, width4, begin4, tid, r);
+          load_norm_chunk4(next, width4, begin4, tid, w);
+        }
+#pragma unroll
+        for (uint i = 0; i < kNormVecs; ++i) {
+          const uint col4 = begin4 + tid + kNormThreads * i;
+          if (col4 < width4)
+            out4[col4] = bfloat4((r[i] * inverse_next) * float4(w[i]));
+        }
+      }
+    } else {
+      threadgroup_barrier(mem_flags::mem_device);
+      store_norm_spans<Table>(row_stream, next, output, table, sums, inverse_next, width, row, lane, sg);
+    }
+    return;
+  }
   float r[kNormColumns];
   W w[kNormColumns];
   const float sum = add_norm_to_stream<W, Post>(rows + ulong(row) * width, post, row_stream, width, tid, lane, sg,
@@ -225,13 +364,10 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
       if (width > kNormChunk)
         load_norm_chunk(row_stream, width, begin, tid, r);
       load_norm_chunk(next, width, begin, tid, w);
-      // norm_rms_row's register path's stores, as they are there: an inline
-      // function of them both would reorder norm_rms_row's blocks, every
-      // family's.
       for (uint i = 0; i < kNormColumns; ++i) {
         const uint column = begin + tid + kNormThreads * i;
         if (column < width)
-          output[row * width + column] = bfloat((r[i] * inverse_next) * float(w[i]));
+          output[ulong(row) * width + column] = bfloat((r[i] * inverse_next) * float(w[i]));
       }
     }
   } else {
