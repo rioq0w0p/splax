@@ -1,0 +1,29 @@
+Splax (Splash v1.9.0-based Fork)
+Copyright (c) 2026 Contributors to this fork
+
+This product is a modified derivative work based on Splash (incoai/splash):
+  Upstream repository: https://github.com/incoai/splash
+  Upstream base version: v1.9.0 (commit f3e5792c, Apache License 2.0)
+  License: Apache License, Version 2.0 (see LICENSE)
+
+Summary of Modifications from Upstream incoai/splash v1.9.0:
+  1. Vision & Dense Metal Kernel Optimizations (cherry-picked from upstream PRs):
+     - Vectorized vision_qkv_prepare with bfloat4 and threadgroup-cached RoPE
+     - Cooperative tensor stores in dense_linear and fast exp2 in GELU-tanh
+     - Base-2 lazy rescale and 16 KiB in-place tile in dense_attention
+  2. Multimodal HTTP /v1/judgments Image Support:
+     - Engine score requests carrying image spans / pixel providers
+     - server/scoring.py, server/frontend.py
+  3. Context-Aware Japanese Output Guard (SPLASH_JA_GUARD):
+     - server/ja_guard.py (added)
+     - server/frontend.py
+
+Previous Fork Baseline:
+  The earlier v1.8.1-based fork (with SPLASH_DRAFT_VOCAB_FILE, SPLASH_CROSS_LOOKUP,
+  SPLASH_FAST_RESTORE, SPLASH_FOREGROUND_DECODE_GAP_MS, and SPLASH_JA_GUARD) is
+  preserved on the `v1.8.1-splax` branch and tag.
+
+Third-Party Notices:
+  This distribution retains all third-party attributions and licenses from
+  upstream Splash in THIRD_PARTY_NOTICES. Model weights retain their respective
+  licenses.
