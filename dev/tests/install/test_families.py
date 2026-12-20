@@ -141,6 +141,8 @@ class OptionReportTests(unittest.TestCase):
             {
                 name: ["int8", "bf16", "nvfp4"]
                 if name == "Qwen4-35B-A3B"
+                else ["int8", "bf16", "nvfp4", "hybrid-q4"]
+                if name == "Muse-Glimmer-1.5-30B"
                 else ["int8", "bf16"]
                 for name in UNUSABLE
             },

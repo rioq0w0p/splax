@@ -134,6 +134,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  bool qsaMinContextSet = false;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -258,6 +259,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--qsa-min-context requires 0 or an integer up to " +
                          std::to_string(kv::kMaximumLogicalTokens));
       }
+      qsaMinContextSet = true;
     } else if (option == "--vision-dynamic") {
       if (value != "on" && value != "off")
         throw UsageError("--vision-dynamic requires on or off");
@@ -275,6 +277,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (qsaMinContextSet && result.qsaIndexerPath.empty())
+    throw UsageError("--qsa-min-context requires --qsa-indexer");
   if (!result.qsaIndexerPath.empty() && result.sparseGlobalPages)
     throw UsageError("--qsa-indexer and --sparse-global-pages cannot be enabled together");
   result.modelRoot = requireModelRoot(argv[2]);

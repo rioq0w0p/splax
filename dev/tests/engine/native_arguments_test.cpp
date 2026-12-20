@@ -214,6 +214,17 @@ void testServerCommandLines(const char *path) {
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"hybrid_q4", [](NativeArguments &read) { read.kvFormat = kv::Format::HybridQ4; }},
+      {"sparse_global_pages", [](NativeArguments &read) { read.sparseGlobalPages = 512; }},
+      {"sparse_global_pages_default", [](NativeArguments &) {}},
+      {"qsa_indexer",
+       [](NativeArguments &read) { read.qsaIndexerPath = std::filesystem::path("/srv/model-qsa-indexer.safetensors"); }},
+      {"qsa_indexer_min_context",
+       [](NativeArguments &read) {
+         read.qsaIndexerPath = std::filesystem::path("/srv/model-qsa-indexer.safetensors");
+         read.qsaMinContext = 0;
+       }},
+      {"vision_dynamic", [](NativeArguments &read) { read.visionDynamic = true; }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -239,7 +250,11 @@ void testServerCommandLines(const char *path) {
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes;
+           read.weights == meant.weights && read.lanes == meant.lanes &&
+           read.sparseGlobalPages == meant.sparseGlobalPages &&
+           read.qsaIndexerPath == meant.qsaIndexerPath &&
+           read.qsaMinContext == meant.qsaMinContext &&
+           read.visionDynamic == meant.visionDynamic;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -340,14 +355,19 @@ void testRefusals() {
     require(qsa.qsaIndexerPath == std::filesystem::path("/tmp/indexer.safetensors") &&
                 qsa.qsaMinContext == 32768,
             "--qsa-indexer / --qsa-min-context were not read");
-    require(parse(model, {"auto", "auto", "--qsa-min-context", "0"}).qsaMinContext == 0,
+    require(parse(model, {"auto", "auto", "--qsa-indexer", "/tmp/indexer.safetensors", "--qsa-min-context", "0"})
+                    .qsaMinContext == 0,
             "--qsa-min-context 0 was not read");
     require(parse(model, {"auto", "auto"}).qsaMinContext == 16384,
             "default --qsa-min-context was not 16384");
   }
   refuses({"auto", "auto", "--qsa-indexer", ""}, "--qsa-indexer requires a safetensors file path");
-  refuses({"auto", "auto", "--qsa-min-context", "-1"}, "--qsa-min-context requires 0 or an integer up to");
-  refuses({"auto", "auto", "--qsa-min-context", "16K"}, "--qsa-min-context requires 0 or an integer up to");
+  refuses({"auto", "auto", "--qsa-min-context", "0"}, "--qsa-min-context requires --qsa-indexer");
+  refuses({"auto", "auto", "--qsa-min-context", "16384"}, "--qsa-min-context requires --qsa-indexer");
+  refuses({"auto", "auto", "--qsa-indexer", "/tmp/indexer.safetensors", "--qsa-min-context", "-1"},
+          "--qsa-min-context requires 0 or an integer up to");
+  refuses({"auto", "auto", "--qsa-indexer", "/tmp/indexer.safetensors", "--qsa-min-context", "16K"},
+          "--qsa-min-context requires 0 or an integer up to");
   refuses({"auto", "auto", "--qsa-indexer", "/tmp/indexer.safetensors", "--sparse-global-pages", "256"},
           "--qsa-indexer and --sparse-global-pages cannot be enabled together");
   require(!parse(model, {"auto", "auto"}).visionDynamic, "default --vision-dynamic was not off");

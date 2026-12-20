@@ -149,9 +149,106 @@ OPTIONS = {
     ),
     "--kv-format": values(
         "--kv-format",
-        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"},
+        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4", "hybrid-q4": "hybrid-q4"},
         ("fp16", "fp4"),
     ),
+    "--sparse-global-pages": (
+        [
+            (["--sparse-global-pages=0"], 0),
+            (["--sparse-global-pages=128"], 128),
+            (["--sparse-global-pages=512"], 512),
+            (["--sparse-global-pages=4096"], 4096),
+        ],
+        [
+            ["--sparse-global-pages=-1"],
+            ["--sparse-global-pages=1"],
+            ["--sparse-global-pages=127"],
+            ["--sparse-global-pages=4097"],
+            ["--sparse-global-pages=512K"],
+            ["--sparse-global-pages="],
+            [
+                "--sparse-global-pages=256",
+                "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+            ],
+        ],
+    ),
+    "--qsa-indexer": (
+        [
+            (
+                ["--qsa-indexer=/srv/model-qsa-indexer.safetensors"],
+                Path("/srv/model-qsa-indexer.safetensors"),
+            ),
+            (
+                ["--qsa-indexer=~/model-qsa-indexer.safetensors"],
+                Path.home() / "model-qsa-indexer.safetensors",
+            ),
+            (
+                ["--qsa-indexer=relative/model-qsa-indexer.safetensors"],
+                Path("relative/model-qsa-indexer.safetensors").absolute(),
+            ),
+            (
+                [
+                    "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                    "--sparse-global-pages=0",
+                ],
+                Path("/srv/model-qsa-indexer.safetensors"),
+            ),
+        ],
+        [
+            ["--qsa-indexer="],
+            ["--qsa-indexer=   "],
+            [
+                "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                "--sparse-global-pages=256",
+            ],
+        ],
+    ),
+    "--qsa-min-context": (
+        [
+            (
+                [
+                    "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                    "--qsa-min-context=0",
+                ],
+                0,
+            ),
+            (
+                [
+                    "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                    "--qsa-min-context=16384",
+                ],
+                16384,
+            ),
+            (
+                [
+                    "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                    "--qsa-min-context=1048576",
+                ],
+                1048576,
+            ),
+        ],
+        [
+            ["--qsa-min-context=0"],
+            ["--qsa-min-context=16384"],
+            [
+                "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                "--qsa-min-context=-1",
+            ],
+            [
+                "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                "--qsa-min-context=1048577",
+            ],
+            [
+                "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                "--qsa-min-context=16K",
+            ],
+            [
+                "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                "--qsa-min-context=",
+            ],
+        ],
+    ),
+    "--vision-dynamic": ([(["--vision-dynamic"], True)], []),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
     ),
@@ -598,8 +695,13 @@ class ServeOptionsTests(unittest.TestCase):
         # without the other: the effort of every request and the default
         # effort, and --recalibrate-ane and --disable-ane.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--default-reasoning-effort", "--disable-ane", "--sparse-global-pages"),
+            (
+                "--reasoning-effort",
+                "--recalibrate-ane",
+                "--qsa-indexer",
+                "--qsa-min-context",
+            ),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)
@@ -793,6 +895,87 @@ class ServeOptionsTests(unittest.TestCase):
                 "auto",
                 "--relaunch-context",
                 "1000000",
+            ],
+        )
+
+    def test_qsa_indexer_resolves_relative_paths_to_absolute(self):
+        rel = Path("weights/model-qsa-indexer.safetensors")
+        expected = rel.absolute()
+        self.assertEqual(serve_options.parse_qsa_indexer(str(rel)), expected)
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__):
+                parsed = parse([*required, f"--qsa-indexer={rel}"])
+                self.assertEqual(parsed.qsa_indexer, expected)
+                self.assertTrue(parsed.qsa_indexer.is_absolute())
+
+    def test_qsa_min_context_requires_qsa_indexer(self):
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__):
+                refusal = self.refuse(parse, [*required, "--qsa-min-context=0"])
+                self.assertIn("--qsa-min-context needs --qsa-indexer", refusal)
+                args = parse(
+                    [
+                        *required,
+                        "--qsa-indexer=/srv/qsa.safetensors",
+                        "--qsa-min-context=32768",
+                    ]
+                )
+                self.assertEqual(args.qsa_indexer, Path("/srv/qsa.safetensors"))
+                self.assertEqual(args.qsa_min_context, 32768)
+
+    def test_qsa_indexer_and_sparse_global_pages_are_mutually_exclusive(self):
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__):
+                refusal = self.refuse(
+                    parse,
+                    [
+                        *required,
+                        "--qsa-indexer=/srv/qsa.safetensors",
+                        "--sparse-global-pages=512",
+                    ],
+                )
+                self.assertIn(
+                    "--qsa-indexer and --sparse-global-pages cannot be enabled together",
+                    refusal,
+                )
+                allowed = parse(
+                    [
+                        *required,
+                        "--qsa-indexer=/srv/qsa.safetensors",
+                        "--sparse-global-pages=0",
+                    ]
+                )
+                self.assertEqual(allowed.qsa_indexer, Path("/srv/qsa.safetensors"))
+                self.assertEqual(allowed.sparse_global_pages, 0)
+
+    def test_muse15_long_context_options_reach_native_command(self):
+        model = "community/custom-splash"
+        required = [str(api.ROOT / "install/models" / model), "--model", model]
+        args = api.parse_args(
+            [
+                *required,
+                "--kv-format=hybrid-q4",
+                "--qsa-indexer=/srv/model-qsa-indexer.safetensors",
+                "--qsa-min-context=8192",
+                "--vision-dynamic",
+            ]
+        )
+        self.assertEqual(
+            api._native_command(args, args.model_root),
+            [
+                args.binary,
+                "serve-native",
+                args.model_root,
+                "auto",
+                "auto",
+                "--kv-format",
+                "hybrid-q4",
+                "--qsa-indexer",
+                "/srv/model-qsa-indexer.safetensors",
+                "--vision-dynamic",
+                "on",
+                "--qsa-min-context",
+                "8192",
             ],
         )
 

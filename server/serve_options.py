@@ -247,7 +247,7 @@ def parse_qsa_indexer(value):
     path = value.strip()
     if not path:
         raise argparse.ArgumentTypeError("must name a .safetensors file")
-    return str(Path(path).expanduser())
+    return Path(path).expanduser().absolute()
 
 
 def parse_qsa_min_context(value):
@@ -1423,6 +1423,8 @@ def check_serve_arguments(parser, args):
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
         )
+    if args.qsa_min_context is not None and args.qsa_indexer is None:
+        parser.error("--qsa-min-context needs --qsa-indexer")
     if args.qsa_indexer is not None and args.sparse_global_pages:
         parser.error(
             "--qsa-indexer and --sparse-global-pages cannot be enabled together"

@@ -63,3 +63,9 @@ expert_memory | --expert-memory 16G | auto auto --expert-memory 17179869184
 expert_memory_off | --expert-memory off | auto auto --expert-memory off
 expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
 sparse_kv_memory | --sparse-kv-memory 1200M | auto auto --sparse-kv-memory 1258291200
+hybrid_q4 | --kv-format hybrid-q4 | auto auto --kv-format hybrid-q4
+sparse_global_pages | --sparse-global-pages 512 | auto auto --sparse-global-pages 512
+sparse_global_pages_default | --sparse-global-pages 0 | auto auto
+qsa_indexer | --qsa-indexer /srv/model-qsa-indexer.safetensors | auto auto --qsa-indexer /srv/model-qsa-indexer.safetensors
+qsa_indexer_min_context | --qsa-indexer /srv/model-qsa-indexer.safetensors --qsa-min-context 0 | auto auto --qsa-indexer /srv/model-qsa-indexer.safetensors --qsa-min-context 0
+vision_dynamic | --vision-dynamic | auto auto --vision-dynamic on
