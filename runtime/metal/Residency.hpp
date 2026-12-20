@@ -1,4 +1,3 @@
-// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #pragma once
 
 #include "AwakeClock.hpp"
@@ -72,43 +71,18 @@ public:
   // Adds the buffer to the set and restarts the keep-alive: a held set wires
   // it at the commit, and a lapsed one is requested again off the caller's
   // thread (use()).
-  void beginBatch() {
-    dispatch_sync(queue_, ^{ ++batchDepth_; });
-  }
-
-  void endBatch(bool requestUse) {
-    dispatch_sync(queue_, ^{
-      if (batchDepth_ > 0) --batchDepth_;
-      if (batchDepth_ == 0 && batchDirty_) {
-        [set_ commit];
-        batchDirty_ = false;
-      }
-    });
-    if (requestUse) use();
-  }
-
   void add(id<MTLBuffer> buffer) {
-    __block bool batched = false;
     dispatch_sync(queue_, ^{
       [set_ addAllocation:buffer];
-      if (batchDepth_ > 0) {
-        batchDirty_ = true;
-        batched = true;
-      } else {
-        [set_ commit];
-      }
+      [set_ commit];
     });
-    if (!batched) use();
+    use();
   }
 
   void remove(id<MTLBuffer> buffer) {
     dispatch_sync(queue_, ^{
       [set_ removeAllocation:buffer];
-      if (batchDepth_ > 0) {
-        batchDirty_ = true;
-      } else {
-        [set_ commit];
-      }
+      [set_ commit];
     });
   }
 
@@ -168,8 +142,6 @@ private:
   std::mutex mutex_;
   AwakeClock::time_point lastUse_;
   bool held_ = false;
-  int batchDepth_ = 0;
-  bool batchDirty_ = false;
 };
 
 } // namespace splash::metal

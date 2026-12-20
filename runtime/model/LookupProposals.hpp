@@ -1,4 +1,3 @@
-// Modified in this Apache-2.0 fork of incoai/splash (base v1.8.1).
 #pragma once
 
 // Proposals a request's own tokens make (prompt lookup): where its latest
@@ -10,7 +9,6 @@
 
 #include <array>
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <vector>
 
@@ -20,11 +18,12 @@ namespace splash::model {
 // anchor included), and for the latest of them the match: the earlier
 // occurrence of the longest suffix of the tokens, its length counted up to
 // kLongestMatch, the most recent among those of that length, and none shorter
-// than kMinimumMatch. A suffix automaton over the tokens finds it as each
-// token is appended, in amortized constant time and a walk of at most
-// kLongestMatch states, so reading the match costs nothing. It keeps two
-// states and three transitions a token at most: a traced 100K-token agent
-// prompt took 5-6 ms to append on an M5 Max, and 89 bytes a token.
+// than kMinimumMatch. A compressed trie stores the last kLongestMatch
+// tokens at each end, in reverse order. Each path's latest end supplies
+// both the tokens along that path and the tie-break for a match. A token
+// walks at most kLongestMatch nodes and adds at most one node or table
+// entry: a 128K-token prompt of this repository's sources took 6 ms to
+// append on an M5 Pro, and 24 bytes a token, within kLookupIndexTokenBytes.
 class LookupIndex final {
 public:
   // In decode traces, the target chose a 2-token match's first token 34%
@@ -34,10 +33,8 @@ public:
   static constexpr uint32_t kMinimumMatch = 3;
   // Counting up to 64 tokens chose the same occurrence as counting up to
   // 4096 at all 17,419 traced decode cycles; up to 32 chose another at 25 of
-  // them and lost 0.2% of the lookup tokens the target accepted. It bounds
-  // the walk each append makes, which a run of one repeated token would
-  // otherwise make one state longer each token: 100K of one token append in
-  // under 10 ms.
+  // them and lost 0.2% of the lookup tokens the target accepted. It bounds the
+  // depth even on a run of one token.
   static constexpr uint32_t kLongestMatch = 64;
 
   struct Match final {
@@ -61,44 +58,34 @@ public:
   [[nodiscard]] std::span<const uint32_t> proposals(uint32_t count) const noexcept;
 
 private:
-  static constexpr uint32_t kNone = UINT32_MAX;
-
-  // A class of substrings that end at the same positions: those of lengths
-  // (link's length, length], each a suffix of the longest.
-  struct State final {
-    uint32_t length = 0;
-    // The class of the longest suffix of its strings that ends elsewhere
-    // too; kNone for the empty string's.
-    uint32_t link = kNone;
-    // Its first transition (Edge::next chains the rest).
-    uint32_t edges = kNone;
-    // Where its strings last ended. Exact while it holds a string of at most
-    // kLongestMatch tokens, the only states a match reads it from.
-    uint32_t recent = 0;
+  // An edge leads to a branch or directly to a token position. A leaf
+  // needs no node: the position gives its depth, up to kLongestMatch. Its
+  // bit 31 marks it, as a request holds far fewer than 2^31 tokens (append
+  // refuses more).
+  static constexpr uint32_t kLeaf = uint32_t{1} << 31;
+  struct Branch final {
+    uint32_t token, child;
+  };
+  struct Node final {
+    uint32_t depth, end;
+    Branch first, second;
   };
   struct Edge final {
-    uint32_t from = 0;
-    uint32_t token = 0;
-    uint32_t to = 0;
-    uint32_t next = kNone;
+    uint32_t parent, child;
   };
-
-  void extend(uint32_t token);
-  // The transition from `state` on `token`; kNone without one.
-  [[nodiscard]] uint32_t find(uint32_t state, uint32_t token) const noexcept;
-  void connect(uint32_t from, uint32_t token, uint32_t to);
-  void place(uint32_t edge) noexcept;
+  // A split always supplies two branches. Only additional branches
+  // and the root's 3-token keys go in the table.
+  [[nodiscard]] uint32_t latest(uint32_t child) const noexcept {
+    return child & kLeaf ? child ^ kLeaf : nodes_[child].end;
+  }
+  [[nodiscard]] size_t locate(uint32_t parent, uint32_t pos) const noexcept;
+  void grow();
+  void extend(uint32_t pos);
 
   std::vector<uint32_t> tokens_;
-  std::vector<State> states_;
-  std::vector<Edge> edges_;
-  // An open-addressed table of the transitions by (from, token): an edge's
-  // index plus one, 0 where empty; at most half full.
-  std::vector<uint32_t> slots_;
-  // The class of all the tokens, and that of their last min(size,
-  // kLongestMatch) tokens.
-  uint32_t last_ = 0;
-  uint32_t capped_ = 0;
+  std::vector<Node> nodes_;
+  std::vector<Edge> table_;
+  size_t occupied_ = 0;
   Match match_;
 };
 
@@ -249,35 +236,5 @@ struct LookupOutcome final {
 [[nodiscard]] LookupOutcome lookupOutcome(std::span<const uint32_t> chain, std::span<const uint32_t> treeTokens,
                                           std::span<const ops::TreeRow> tree, uint32_t verifyRows,
                                           std::span<const uint32_t> retained, std::span<const uint32_t> candidates);
-
-// Fixed-memory (~2.5 MiB) cross-request rolling N-gram lookup cache:
-// stores up to 131,072 recent tokens from completed requests separated by a
-// sentinel token and indexes 4-gram endings in a 4-way set-associative hash
-// table for <100 ns lossless speculative proposal lookup across turns/files.
-class CrossRequestLookup final {
-public:
-  static constexpr uint32_t kKeyLen = 4;
-  static constexpr uint32_t kMinMatch = 6;
-  static constexpr uint32_t kRingSize = 131072; // 128K tokens (512 KiB)
-  static constexpr uint32_t kRingMask = kRingSize - 1;
-  static constexpr uint32_t kBuckets = 65536; // 64K x 4-way x 8B (2.0 MiB)
-  static constexpr uint32_t kBucketMask = kBuckets - 1;
-  static constexpr uint32_t kWays = 4;
-  static constexpr uint32_t kSentinel = UINT32_MAX - 1;
-
-  void ingest(std::span<const uint32_t> tokens, std::optional<uint32_t> finalToken = std::nullopt);
-  [[nodiscard]] uint32_t query(std::span<const uint32_t> tail, uint32_t maxCount,
-                               std::vector<uint32_t> &out) const;
-  [[nodiscard]] uint64_t totalWritten() const noexcept { return totalWritten_; }
-
-private:
-  void ensureAllocated();
-  void appendToken(uint32_t token) noexcept;
-
-  std::vector<uint32_t> ring_;
-  std::vector<std::array<uint64_t, kWays>> buckets_;
-  uint64_t totalWritten_ = 0;
-  uint32_t runSinceSentinel_ = 0;
-};
 
 } // namespace splash::model
