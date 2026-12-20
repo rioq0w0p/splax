@@ -21,11 +21,15 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/MuseQsa.h"
+#include "engine/KvPool.hpp"
 #include "metal/abi/VerifyTree.h"
 #include "model/MuseQsaIndexer.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/Linear.hpp"
+#include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
+#include <unordered_map>
+#include <unordered_set>
 
 #include <algorithm>
 #include <array>
@@ -491,6 +495,483 @@ void testGpuOracleAndTreeCommit(metal::MetalBackend &backend) {
   require(commitErr < 0.01 && pendingErr < 0.02, "committed block key or pending raw key diverged from CPU oracle");
 }
 
+uint32_t hashQsaSet(SplashKvPage page, uint32_t setMask) {
+  uint64_t h = page;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return static_cast<uint32_t>(h) & setMask;
+}
+
+uint32_t hashQsaWay(SplashKvPage page) {
+  uint64_t h = page ^ (page >> 17);
+  h *= 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 33;
+  return static_cast<uint32_t>(h) & (MUSE_QSA_CACHE_WAYS - 1u);
+}
+
+// Compute expected pooled BF16 key for a constant-value input block (all 4 tokens equal `rawVal[d]`
+// with ONE_PLUS norm = 1.0 + 0.0 = 1.0, rotated at `blkFirst`).
+std::vector<uint16_t> expectedPooledKey(const std::vector<float> &rawVal, uint32_t blkFirst) {
+  std::vector<float> v = rawVal;
+  const std::vector<float> zeroNorm(kHeadDim, 0.0f);
+  cpuApplyRmsNormAndPartialRope(v, zeroNorm, SPLASH_RMS_EPSILON, blkFirst);
+  std::vector<uint16_t> out(kHeadDim);
+  for (uint32_t d = 0; d < kHeadDim; ++d) out[d] = floatToBf16(v[d]);
+  return out;
+}
+
+void testSetFullEvictionConcurrency(metal::MetalBackend &backend) {
+  const model::MuseQsaAllocationSizes sizes =
+      model::museQsaAllocationSizes(kGlobalLayers, 8, 2048, 32, 256);
+  model::MuseQsaRuntimeBuffers buffers = model::allocateMuseQsaBuffers(backend, sizes);
+  const uint32_t setMask = sizes.cacheSets - 1u;
+  constexpr uint32_t kTargetSet = 17u;
+
+  // Find 4 initial pages (P0..P3) hashing to kTargetSet, and 8 evicting pages (E0..E7)
+  // hashing to kTargetSet where E0..E3 ALL share the exact same initial victim way (way 0)
+  // so concurrent threadgroups contend on the exact same victim slot!
+  std::vector<SplashKvPage> initPages;
+  std::vector<SplashKvPage> victimZeroPages;
+  for (uint64_t candidate = 0x10000ULL; initPages.size() < 4 || victimZeroPages.size() < 8; candidate += 1) {
+    if (hashQsaSet(candidate, setMask) != kTargetSet) continue;
+    if (initPages.size() < 4) {
+      initPages.push_back(candidate);
+    } else if (hashQsaWay(candidate) == 0u) {
+      victimZeroPages.push_back(candidate);
+    }
+  }
+
+  metal::MetalBuffer kNormBuf =
+      backend.allocateBuffer(kHeadDim * sizeof(float), metal::BufferStorage::Shared, "qsa-evict-knorm");
+  auto *kn = static_cast<float *>(kNormBuf.contents());
+  for (uint32_t d = 0; d < kHeadDim; ++d) kn[d] = 1.0f; // ONE_PLUS = 1.0 + 0.0
+
+  // Give every page tag a distinct, orthogonal-ish pattern across dims so mixing any two
+  // pages' keys is immediately detected.
+  std::vector<SplashKvPage> allTags;
+  allTags.insert(allTags.end(), initPages.begin(), initPages.end());
+  allTags.insert(allTags.end(), victimZeroPages.begin(), victimZeroPages.end());
+  std::unordered_map<SplashKvPage, std::vector<float>> tagRaw;
+  std::unordered_map<SplashKvPage, std::array<std::vector<uint16_t>, MUSE_QSA_PAGE_BLOCKS>> tagExpected;
+  for (size_t idx = 0; idx < allTags.size(); ++idx) {
+    std::vector<float> raw(kHeadDim, 0.0f);
+    for (uint32_t d = 0; d < kHeadDim; ++d) {
+      const float phase = float(idx + 1) * 0.37f + float(d) * 0.11f;
+      raw[d] = widenBfloat16(floatToBf16(std::sin(phase) + 0.25f * float(idx + 1)));
+    }
+    std::array<std::vector<uint16_t>, MUSE_QSA_PAGE_BLOCKS> blocks{};
+    for (uint32_t b = 0; b < MUSE_QSA_PAGE_BLOCKS; ++b) {
+      blocks[b] = expectedPooledKey(raw, b * MUSE_QSA_COMPRESS_RATIO);
+    }
+    tagRaw[allTags[idx]] = std::move(raw);
+    tagExpected[allTags[idx]] = std::move(blocks);
+  }
+
+  constexpr uint32_t kSeqs = 4;
+  constexpr uint32_t kRowsPerSeq = SPLASH_TARGET_KV_BLOCK_TOKENS; // 32 tokens = 1 full page (8 blocks)
+  metal::MetalBuffer keysBuf = backend.allocateBuffer(
+      uint64_t{kSeqs} * kRowsPerSeq * kHeadDim * sizeof(uint16_t), metal::BufferStorage::Shared, "qsa-evict-keys");
+  metal::MetalBuffer laneRowsBuf =
+      backend.allocateBuffer(kSeqs * sizeof(SplashLaneRows), metal::BufferStorage::Shared, "qsa-evict-lr");
+  std::vector<metal::MetalBuffer> ptBufs;
+  for (uint32_t s = 0; s < kSeqs; ++s) {
+    ptBufs.push_back(backend.allocateBuffer(sizeof(SplashKvPage), metal::BufferStorage::Shared, "qsa-evict-pt"));
+  }
+
+  auto dispatchFourPages = [&](const std::array<SplashKvPage, kSeqs> &tags) {
+    auto *kd = static_cast<uint16_t *>(keysBuf.contents());
+    auto *lr = static_cast<SplashLaneRows *>(laneRowsBuf.contents());
+    MuseQsaPoolPrefillParams params{};
+    params.sequences = kSeqs;
+    params.rows = kSeqs * kRowsPerSeq;
+    params.layer_slot = 0;
+    params.num_global_layers = sizes.globalLayers;
+    params.cache_sets = sizes.cacheSets;
+    params.rope_theta = MUSE_QSA_ROPE_THETA;
+    for (uint32_t s = 0; s < kSeqs; ++s) {
+      *static_cast<SplashKvPage *>(ptBufs[s].contents()) = tags[s];
+      lr[s] = SplashLaneRows{.first = s * kRowsPerSeq, .rows = kRowsPerSeq};
+      params.lane_id[s] = s;
+      params.first_position[s] = 0;
+      params.page_begin[s] = 0;
+      params.page_end[s] = 1;
+      const auto &raw = tagRaw.at(tags[s]);
+      for (uint32_t t = 0; t < kRowsPerSeq; ++t) {
+        for (uint32_t d = 0; d < kHeadDim; ++d) {
+          kd[(uint64_t{s * kRowsPerSeq + t}) * kHeadDim + d] = floatToBf16(raw[d]);
+        }
+      }
+    }
+    const ops::LaneTable table = ops::laneTable({ptBufs});
+    metal::CommandGraph graph;
+    graph.add("muse_qsa_pool_prefill", {keysBuf, buffers.pending, kNormBuf, buffers.cache, laneRowsBuf},
+              params, {1, 1, kSeqs}, {kHeadDim, 1, 1});
+    graph.addresses(table);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  };
+
+  const auto *cacheSlots = static_cast<const MuseQsaPageSlot *>(buffers.cache.contents());
+  auto verifySetInvariants = [&](const std::string &phase, uint32_t expectedPublished) {
+    const uint32_t base = kTargetSet * MUSE_QSA_CACHE_WAYS;
+    std::unordered_set<SplashKvPage> seen;
+    uint32_t published = 0;
+    for (uint32_t w = 0; w < MUSE_QSA_CACHE_WAYS; ++w) {
+      const MuseQsaPageSlot &slot = cacheSlots[base + w];
+      require(slot.state == 0u || slot.state == 2u,
+              phase + ": way " + std::to_string(w) + " left in non-quiescent state " + std::to_string(slot.state));
+      if (slot.state == 0u) continue;
+      ++published;
+      require(tagExpected.count(slot.tag) == 1, phase + ": unknown corrupted tag in way " + std::to_string(w));
+      require(seen.insert(slot.tag).second, phase + ": duplicate tag across ways in set");
+      require(slot.valid_mask == 0xFFu,
+              phase + ": expected full valid_mask 0xFF, got " + std::to_string(slot.valid_mask));
+      const auto &expBlocks = tagExpected.at(slot.tag);
+      for (uint32_t b = 0; b < MUSE_QSA_PAGE_BLOCKS; ++b) {
+        for (uint32_t d = 0; d < kHeadDim; ++d) {
+          const float got = widenBfloat16(slot.keys[b * kHeadDim + d]);
+          const float exp = widenBfloat16(expBlocks[b][d]);
+          require(std::abs(got - exp) < 0.03f,
+                  phase + ": corrupted key data in way " + std::to_string(w) + " block " + std::to_string(b));
+        }
+      }
+    }
+    require(published == expectedPublished,
+            phase + ": expected " + std::to_string(expectedPublished) + " published ways, got " +
+                std::to_string(published));
+  };
+
+  // Fill all 4 ways of kTargetSet.
+  dispatchFourPages({initPages[0], initPages[1], initPages[2], initPages[3]});
+  verifySetInvariants("init-fill", 4);
+
+  // Repeatedly launch 4 concurrent evictors that ALL hash to kTargetSet AND ALL pick victim way 0.
+  for (uint32_t round = 0; round < 16; ++round) {
+    const uint32_t off = (round & 1u) * 4u;
+    dispatchFourPages({victimZeroPages[off + 0], victimZeroPages[off + 1],
+                       victimZeroPages[off + 2], victimZeroPages[off + 3]});
+    verifySetInvariants("evict-round-" + std::to_string(round), 4);
+  }
+  std::printf("PASS: Muse QSA atomic set-full eviction concurrency (16 rounds x 4 colliding victim-way threadgroups)\n");
+}
+
+void testConcurrentValidMaskUpdates(metal::MetalBackend &backend) {
+  const model::MuseQsaAllocationSizes sizes =
+      model::museQsaAllocationSizes(kGlobalLayers, 8, 2048, 32, 256);
+  model::MuseQsaRuntimeBuffers buffers = model::allocateMuseQsaBuffers(backend, sizes);
+  const uint32_t setMask = sizes.cacheSets - 1u;
+  constexpr SplashKvPage kSharedTag = 0x20000ULL | 5u;
+
+  metal::MetalBuffer kNormBuf =
+      backend.allocateBuffer(kHeadDim * sizeof(float), metal::BufferStorage::Shared, "qsa-mask-knorm");
+  auto *kn = static_cast<float *>(kNormBuf.contents());
+  for (uint32_t d = 0; d < kHeadDim; ++d) kn[d] = 1.0f;
+
+  // Build 8 distinct block patterns (blocks 0..7) for the shared page.
+  std::array<std::vector<float>, MUSE_QSA_PAGE_BLOCKS> blockRaw{};
+  std::array<std::vector<uint16_t>, MUSE_QSA_PAGE_BLOCKS> blockExp{};
+  for (uint32_t b = 0; b < MUSE_QSA_PAGE_BLOCKS; ++b) {
+    blockRaw[b].resize(kHeadDim);
+    for (uint32_t d = 0; d < kHeadDim; ++d) {
+      blockRaw[b][d] = widenBfloat16(floatToBf16(std::cos(float(b + 1) * 0.53f + float(d) * 0.07f)));
+    }
+    blockExp[b] = expectedPooledKey(blockRaw[b], b * MUSE_QSA_COMPRESS_RATIO);
+  }
+
+  constexpr uint32_t kConcurrentSeqs = MUSE_QSA_PAGE_BLOCKS - 1u; // 7 concurrent writers for blocks 1..7
+  metal::MetalBuffer keysBuf = backend.allocateBuffer(
+      uint64_t{MUSE_QSA_PAGE_BLOCKS} * MUSE_QSA_COMPRESS_RATIO * kHeadDim * sizeof(uint16_t),
+      metal::BufferStorage::Shared, "qsa-mask-keys");
+  metal::MetalBuffer laneRowsBuf = backend.allocateBuffer(
+      kConcurrentSeqs * sizeof(SplashLaneRows), metal::BufferStorage::Shared, "qsa-mask-lr");
+  std::vector<metal::MetalBuffer> ptBufs;
+  for (uint32_t s = 0; s < kConcurrentSeqs; ++s) {
+    ptBufs.push_back(backend.allocateBuffer(sizeof(SplashKvPage), metal::BufferStorage::Shared, "qsa-mask-pt"));
+    *static_cast<SplashKvPage *>(ptBufs[s].contents()) = kSharedTag;
+  }
+
+  const auto *cacheSlots = static_cast<const MuseQsaPageSlot *>(buffers.cache.contents());
+  const uint32_t setIdx = hashQsaSet(kSharedTag, setMask);
+
+  for (uint32_t iter = 0; iter < 32; ++iter) {
+    buffers.resetCacheAndPending();
+    auto *kd = static_cast<uint16_t *>(keysBuf.contents());
+    auto *lr = static_cast<SplashLaneRows *>(laneRowsBuf.contents());
+
+    // Step 1: Publish block 0 (tokens 0..3) so kSharedTag is published (state == 2, valid_mask == 0x01).
+    for (uint32_t t = 0; t < MUSE_QSA_COMPRESS_RATIO; ++t) {
+      for (uint32_t d = 0; d < kHeadDim; ++d) {
+        kd[t * kHeadDim + d] = floatToBf16(blockRaw[0][d]);
+      }
+    }
+    lr[0] = SplashLaneRows{.first = 0, .rows = MUSE_QSA_COMPRESS_RATIO};
+    {
+      MuseQsaPoolPrefillParams p0{};
+      p0.sequences = 1;
+      p0.rows = MUSE_QSA_COMPRESS_RATIO;
+      p0.layer_slot = 0;
+      p0.num_global_layers = sizes.globalLayers;
+      p0.cache_sets = sizes.cacheSets;
+      p0.rope_theta = MUSE_QSA_ROPE_THETA;
+      p0.lane_id[0] = 0;
+      p0.first_position[0] = 0;
+      p0.page_begin[0] = 0;
+      p0.page_end[0] = 1;
+      const std::array<metal::MetalBuffer, 1> pt0{ptBufs[0]};
+      metal::CommandGraph graph;
+      graph.add("muse_qsa_pool_prefill", {keysBuf, buffers.pending, kNormBuf, buffers.cache, laneRowsBuf},
+                p0, {1, 1, 1}, {kHeadDim, 1, 1});
+      graph.addresses(ops::laneTable({pt0}));
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    }
+
+    // Step 2: Launch 7 concurrent threadgroups in ONE dispatch, all updating kSharedTag's
+    // disjoint blocks 1..7 simultaneously via atomic_fetch_or_explicit on valid_mask.
+    MuseQsaPoolPrefillParams p1{};
+    p1.sequences = kConcurrentSeqs;
+    p1.rows = kConcurrentSeqs * MUSE_QSA_COMPRESS_RATIO;
+    p1.layer_slot = 0;
+    p1.num_global_layers = sizes.globalLayers;
+    p1.cache_sets = sizes.cacheSets;
+    p1.rope_theta = MUSE_QSA_ROPE_THETA;
+    for (uint32_t s = 0; s < kConcurrentSeqs; ++s) {
+      const uint32_t blk = s + 1u;
+      lr[s] = SplashLaneRows{.first = s * MUSE_QSA_COMPRESS_RATIO, .rows = MUSE_QSA_COMPRESS_RATIO};
+      p1.lane_id[s] = s;
+      p1.first_position[s] = blk * MUSE_QSA_COMPRESS_RATIO;
+      p1.page_begin[s] = 0;
+      p1.page_end[s] = 1;
+      for (uint32_t t = 0; t < MUSE_QSA_COMPRESS_RATIO; ++t) {
+        for (uint32_t d = 0; d < kHeadDim; ++d) {
+          kd[(s * MUSE_QSA_COMPRESS_RATIO + t) * kHeadDim + d] = floatToBf16(blockRaw[blk][d]);
+        }
+      }
+    }
+    {
+      metal::CommandGraph graph;
+      graph.add("muse_qsa_pool_prefill", {keysBuf, buffers.pending, kNormBuf, buffers.cache, laneRowsBuf},
+                p1, {1, 1, kConcurrentSeqs}, {kHeadDim, 1, 1});
+      graph.addresses(ops::laneTable({ptBufs}));
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    }
+
+    // Verify all 8 valid_mask bits are present, state returned cleanly to 2, and all 8 keys match.
+    const MuseQsaPageSlot *found = nullptr;
+    for (uint32_t w = 0; w < MUSE_QSA_CACHE_WAYS; ++w) {
+      const MuseQsaPageSlot &slot = cacheSlots[setIdx * MUSE_QSA_CACHE_WAYS + w];
+      if (slot.tag == kSharedTag) {
+        found = &slot;
+        break;
+      }
+    }
+    require(found != nullptr, "shared page slot disappeared on iter " + std::to_string(iter));
+    require(found->state == 2u,
+            "shared page slot state did not return to 2 (got " + std::to_string(found->state) + ")");
+    require(found->valid_mask == 0xFFu,
+            "lost valid_mask bit under concurrent updates (got 0x" + std::to_string(found->valid_mask) +
+                " on iter " + std::to_string(iter) + ")");
+    for (uint32_t b = 0; b < MUSE_QSA_PAGE_BLOCKS; ++b) {
+      for (uint32_t d = 0; d < kHeadDim; ++d) {
+        const float got = widenBfloat16(found->keys[b * kHeadDim + d]);
+        const float exp = widenBfloat16(blockExp[b][d]);
+        require(std::abs(got - exp) < 0.03f, "concurrent update corrupted block " + std::to_string(b));
+      }
+    }
+  }
+  std::printf("PASS: Muse QSA concurrent atomic valid_mask updates (32 rounds x 7 concurrent writers -> 0xFF)\n");
+}
+
+void testPageIdReuseInvalidation(metal::MetalBackend &backend) {
+  test::TemporaryDirectory dir("muse-qsa-reuse");
+  const auto shardPath = dir.path() / "qsa_reuse.safetensors";
+  makeSyntheticQsaShard(shardPath, "model.language_model.layers.", 99u);
+  const model::MuseQsaWeights weights =
+      model::loadMuseQsaIndexer(shardPath, backend, kTotalLayers, kSlidingLayers, kHidden);
+  const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::Off);
+
+  // Use a real kv::PageStorage + engine::KvPool to exercise releasePage, clearPage, and releaseExtent!
+  kv::Layout kvLayout{};
+  kvLayout.attentionLayers = 2;
+  kvLayout.kvHeads = 1;
+  kvLayout.headDimension = 128;
+  kvLayout.format = kv::Format::BFloat16;
+  const uint32_t extentPages = kvLayout.extentPagesFor(128 * 1024);
+  const metal::AllocationAdmission admit = [](uint64_t, const std::function<void()> &allocate) {
+    allocate();
+    return metal::AllocationResult{};
+  };
+  kv::PageStorage storage(backend, admit, kvLayout, extentPages * 2, extentPages);
+  engine::KvPool kvPool(storage, extentPages);
+
+  constexpr uint32_t kReuseContext = 2560; // 80 pages (> 512 blocks so QSA scoring is active at minContext=0)
+  const model::MuseQsaAllocationSizes sizes =
+      model::museQsaAllocationSizes(kGlobalLayers, 2, kReuseContext, 16, kReuseContext);
+  model::MuseQsaRuntimeBuffers buffers = model::allocateMuseQsaBuffers(backend, sizes);
+  // Make scores Shared so we can inspect cache-miss (+1e30f) vs cache-hit scores directly.
+  buffers.scores = backend.allocateBuffer(sizes.scoresBytes, metal::BufferStorage::Shared, "qsa-reuse-scores");
+
+  storage.observePageInvalidation([&](std::span<const SplashKvPage> invalidated) {
+    buffers.queuePageInvalidations(invalidated);
+  });
+
+  const uint32_t setMask = sizes.cacheSets - 1u;
+  const auto *cacheSlots = static_cast<const MuseQsaPageSlot *>(buffers.cache.contents());
+  auto findSlot = [&](uint32_t layerSlot, SplashKvPage tag) -> const MuseQsaPageSlot * {
+    const uint32_t setIdx = hashQsaSet(tag, setMask);
+    const MuseQsaPageSlot *layerCache = cacheSlots + uint64_t{layerSlot} * sizes.cacheSets * MUSE_QSA_CACHE_WAYS;
+    for (uint32_t w = 0; w < MUSE_QSA_CACHE_WAYS; ++w) {
+      if (layerCache[setIdx * MUSE_QSA_CACHE_WAYS + w].state == 2u &&
+          layerCache[setIdx * MUSE_QSA_CACHE_WAYS + w].tag == tag) {
+        return &layerCache[setIdx * MUSE_QSA_CACHE_WAYS + w];
+      }
+    }
+    return nullptr;
+  };
+
+  // Acquire 68 pages (2176 tokens = 544 blocks > 512 top_blocks) from KvPool.
+  constexpr uint32_t kPages = 68;
+  constexpr uint32_t kTokens = kPages * SPLASH_TARGET_KV_BLOCK_TOKENS; // 2176
+  const engine::KvPageAcquisition acq = kvPool.acquirePages(kPages);
+  require(acq.granted() && acq.pages.size() == kPages, "KvPool failed to acquire test pages");
+
+  metal::MetalBuffer ptBuf =
+      backend.allocateBuffer(kPages * sizeof(SplashKvPage), metal::BufferStorage::Shared, "qsa-reuse-pt");
+  storage.writeEntries(acq.pages, 0, ptBuf);
+  const auto *ptEntries = static_cast<const SplashKvPage *>(ptBuf.contents());
+  const SplashKvPage targetTag = ptEntries[0];
+  const uint32_t targetPageId = acq.pages[0];
+  require(targetTag != SPLASH_KV_PAGE_ABSENT, "page 0 entry must be non-absent");
+
+  metal::MetalBuffer laneRowsBuf =
+      backend.allocateBuffer(sizeof(SplashLaneRows), metal::BufferStorage::Shared, "qsa-reuse-lr");
+  metal::MetalBuffer inputBuf = backend.allocateBuffer(
+      uint64_t{kTokens} * kHidden * sizeof(uint16_t), metal::BufferStorage::Shared, "qsa-reuse-in");
+  auto *inPtr = static_cast<uint16_t *>(inputBuf.contents());
+  for (uint32_t i = 0; i < kTokens * kHidden; ++i) {
+    inPtr[i] = floatToBf16(0.25f * std::sin(float(i % 997) * 0.03f));
+  }
+
+  const std::array<metal::MetalBuffer, 1> ptArr{ptBuf};
+  const ops::LaneTable basePageTables = ops::laneTable({ptArr});
+
+  // 1. Populate both global layers (0 and 1) with Request 1's 2176 tokens.
+  *static_cast<SplashLaneRows *>(laneRowsBuf.contents()) = SplashLaneRows{.first = 0, .rows = kTokens};
+  {
+    metal::CommandGraph graph;
+    const std::array<model::MuseQsaStepSequence, 1> seqs{
+        model::MuseQsaStepSequence{0, 0, kTokens, 0, kv::attentionLists(kTokens)}};
+    for (uint32_t gl = 0; gl < kGlobalLayers; ++gl) {
+      static_cast<void>(model::addMuseQsaStep(backend, graph, plans.linear(), weights, buffers, gl, inputBuf,
+                                              basePageTables, laneRowsBuf, {}, seqs, kTokens, 0, false));
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+  require(findSlot(0, targetTag) != nullptr && findSlot(0, targetTag)->valid_mask == 0xFFu,
+          "layer 0 slot for page 0 must be populated after Request 1");
+  require(findSlot(1, targetTag) != nullptr && findSlot(1, targetTag)->valid_mask == 0xFFu,
+          "layer 1 slot for page 0 must be populated after Request 1");
+
+  // 2. Release page 0 in KvPool -> triggers PageStorage::invalidatePages -> queues targetTag!
+  //    Then re-acquire page 0 (same page ID and same SplashKvPage tag!) and simulate an SSD/prefix
+  //    restore: score a new query token at pos=kTokens WITHOUT re-prefilling page 0.
+  kvPool.releasePage(targetPageId, false);
+  const engine::KvPageAcquisition reacq = kvPool.acquirePages(1);
+  require(reacq.granted() && reacq.pages.size() == 1, "KvPool failed to re-acquire released page");
+  require(reacq.pages[0] == targetPageId, "KvPool must reuse freed page ID for reuse test");
+
+  // Run a 4-token prefill step at firstPosition = kTokens - 4 (page 67, leaving page 0 untouched)
+  // so addMuseQsaStep flushes the queued invalidation for targetTag BEFORE scoring page 0!
+  *static_cast<SplashLaneRows *>(laneRowsBuf.contents()) = SplashLaneRows{.first = 0, .rows = 4};
+  {
+    metal::CommandGraph graph;
+    const std::array<model::MuseQsaStepSequence, 1> seqs{
+        model::MuseQsaStepSequence{0, 0, 4, kTokens - 4, kv::attentionLists(4)}};
+    static_cast<void>(model::addMuseQsaStep(backend, graph, plans.linear(), weights, buffers, 0, inputBuf,
+                                            basePageTables, laneRowsBuf, {}, seqs, 4, 0, false));
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+  require(findSlot(0, targetTag) == nullptr, "reused page 0 must be invalidated in global layer 0");
+  require(findSlot(1, targetTag) == nullptr, "reused page 0 must be invalidated in global layer 1");
+  // Verify muse_qsa_score assigned kMissScore (+1e30f) to all 8 blocks of invalidated page 0,
+  // while non-invalidated page 1 (blocks 8..15) still returned finite cached scores!
+  const auto *scores = static_cast<const float *>(buffers.scores.contents());
+  const float *row3Scores = scores + 3 * sizes.scoreStride;
+  for (uint32_t b = 0; b < MUSE_QSA_PAGE_BLOCKS; ++b) {
+    require(row3Scores[b] >= 1.0e29f,
+            "invalidated reused page block " + std::to_string(b) + " returned stale score " +
+                std::to_string(row3Scores[b]));
+  }
+  for (uint32_t b = MUSE_QSA_PAGE_BLOCKS; b < 2 * MUSE_QSA_PAGE_BLOCKS; ++b) {
+    require(row3Scores[b] < 1.0e20f,
+            "untouched page 1 block " + std::to_string(b) + " should remain a cache hit");
+  }
+
+  // 3. Re-populate ONLY blocks 0..1 (8 tokens) of reused page 0 -> valid_mask must be 0x03 (not 0xFF!).
+  *static_cast<SplashLaneRows *>(laneRowsBuf.contents()) = SplashLaneRows{.first = 0, .rows = 8};
+  {
+    metal::CommandGraph graph;
+    const std::array<model::MuseQsaStepSequence, 1> seqs{
+        model::MuseQsaStepSequence{0, 0, 8, 0, kv::attentionLists(8)}};
+    static_cast<void>(model::addMuseQsaStep(backend, graph, plans.linear(), weights, buffers, 0, inputBuf,
+                                            basePageTables, laneRowsBuf, {}, seqs, 8, MUSE_QSA_DEFAULT_MIN_CONTEXT,
+                                            false));
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+  const MuseQsaPageSlot *repop = findSlot(0, targetTag);
+  require(repop != nullptr && repop->valid_mask == 0x03u,
+          "reused page partial prefill must have valid_mask == 0x03, not stale bits");
+
+  // 4. Test KvPool::clearPage -> PageStorage::clearPages invalidation path.
+  kvPool.clearPage(targetPageId);
+  {
+    metal::CommandGraph graph;
+    model::flushMuseQsaInvalidations(graph, buffers);
+    require(!graph.dispatches().empty(), "clearPage must queue a GPU invalidation dispatch");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+  require(findSlot(0, targetTag) == nullptr, "clearPage must invalidate page slot in QSA cache");
+
+  // 5. Test releaseExtent invalidation path: release all pages so extent becomes reclaimable,
+  //    verify page 1 (which was still cached) gets invalidated when the extent is released!
+  const SplashKvPage page1Tag = ptEntries[1];
+  require(findSlot(0, page1Tag) != nullptr, "page 1 should still be cached before release");
+  for (uint32_t p : acq.pages) kvPool.releasePage(p, false);
+  // Drain the releasePage invalidations first, then manually re-seed page1Tag to specifically test releaseExtent.
+  {
+    metal::CommandGraph graph;
+    model::flushMuseQsaInvalidations(graph, buffers);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+  auto *mutSlots = static_cast<MuseQsaPageSlot *>(buffers.cache.contents());
+  mutSlots[hashQsaSet(page1Tag, setMask) * MUSE_QSA_CACHE_WAYS].tag = page1Tag;
+  mutSlots[hashQsaSet(page1Tag, setMask) * MUSE_QSA_CACHE_WAYS].valid_mask = 0xFFu;
+  mutSlots[hashQsaSet(page1Tag, setMask) * MUSE_QSA_CACHE_WAYS].state = 2u;
+  const uint64_t reclaimed = kvPool.reclaimEmptyExtents(false, 4);
+  require(reclaimed > 0, "expected empty extent to be reclaimed");
+  {
+    metal::CommandGraph graph;
+    model::flushMuseQsaInvalidations(graph, buffers);
+    require(!graph.dispatches().empty(), "releaseExtent must queue GPU invalidation");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+  require(findSlot(0, page1Tag) == nullptr, "releaseExtent must invalidate all slots of released extent");
+
+  // 6. Test clearAll GPU path.
+  mutSlots[0].tag = 0x99990000ULL;
+  mutSlots[0].valid_mask = 0xFFu;
+  mutSlots[0].state = 2u;
+  {
+    metal::CommandGraph graph;
+    model::addMuseQsaInvalidate(graph, buffers, {}, true);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+  require(mutSlots[0].state == 0u && mutSlots[0].tag == SPLASH_KV_PAGE_ABSENT && mutSlots[0].valid_mask == 0u,
+          "clearAll invalidation must zero every cache slot");
+
+  storage.observePageInvalidation({});
+  std::printf("PASS: Muse QSA page ID reuse & invalidation (releasePage, clearPage, releaseExtent, clearAll)\n");
+}
+
 } // namespace
 } // namespace splash
 
@@ -503,6 +984,9 @@ int main(int argc, char **argv) {
     splash::metal::MetalBackend backend(argv[1]);
     splash::testLoaderAndValidation(backend);
     splash::testGpuOracleAndTreeCommit(backend);
+    splash::testSetFullEvictionConcurrency(backend);
+    splash::testConcurrentValidMaskUpdates(backend);
+    splash::testPageIdReuseInvalidation(backend);
     return 0;
   } catch (const std::exception &error) {
     std::fprintf(stderr, "FAIL: %s\n", error.what());

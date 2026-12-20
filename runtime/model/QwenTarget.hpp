@@ -665,6 +665,11 @@ public:
   // (RuntimeInstrumentation::lastTableRows); none for a target that reads no
   // table.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
+  // Sidecar page-address caches (such as Muse Glimmer's QSA indexer) subscribe
+  // to KV page release/clear/copy/extent-release events so reused page IDs
+  // never hit stale cached block keys.
+  [[nodiscard]] virtual bool observesKvPageInvalidations() const noexcept { return false; }
+  virtual void invalidateKvPages(std::span<const SplashKvPage>) {}
 
 protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,

@@ -890,6 +890,11 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
+    if (targetModel->observesKvPageInvalidations()) {
+      kvPages.observePageInvalidation([target = targetModel.get()](std::span<const SplashKvPage> pages) {
+        target->invalidateKvPages(pages);
+      });
+    }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     std::vector<MetalBuffer> scratchBuffers = targetModel->scratchBuffers();
@@ -986,6 +991,12 @@ struct Runtime::Impl {
         pools.push_back(&visionWeightsPool);
     }
     preparePolicyPipelines();
+  }
+
+  ~Impl() {
+    if (targetModel && targetModel->observesKvPageInvalidations()) {
+      kvPages.observePageInvalidation({});
+    }
   }
 
   // Warmup selects greedily, so the first sampled, penalized or constrained

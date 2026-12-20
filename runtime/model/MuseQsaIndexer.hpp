@@ -20,6 +20,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -97,6 +99,12 @@ struct MuseQsaAllocationSizes final {
                                                             uint32_t maxStepRows,
                                                             uint32_t maxPrefillRows) noexcept;
 
+struct MuseQsaInvalidationQueue final {
+  std::mutex mutex;
+  std::vector<SplashKvPage> pages;
+  bool clearAll = false;
+};
+
 struct MuseQsaRuntimeBuffers final {
   MuseQsaAllocationSizes sizes{};
   metal::MetalBuffer cache;      // [globalLayers][cacheSets * 4] MuseQsaPageSlot
@@ -111,11 +119,14 @@ struct MuseQsaRuntimeBuffers final {
   metal::MetalBuffer rowMasks;   // [maxRows] uint32_t
   metal::MetalBuffer lists;      // [maxLists][listStride] uint32_t
   metal::MetalBuffer listCounts; // [maxLists] uint32_t
+  std::shared_ptr<MuseQsaInvalidationQueue> invalidations;
 
   [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(cache); }
   [[nodiscard]] uint64_t allocatedBytes() const noexcept;
   [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const;
   void resetCacheAndPending();
+  void queuePageInvalidation(SplashKvPage pageEntry) const;
+  void queuePageInvalidations(std::span<const SplashKvPage> pageEntries) const;
 };
 
 [[nodiscard]] MuseQsaRuntimeBuffers allocateMuseQsaBuffers(metal::MetalBackend &backend,
@@ -153,6 +164,14 @@ struct MuseQsaStepSequence final {
 
 // Commits accepted decode/verify tree paths into the 4-way QSA key cache and
 // updates pending open-block keys for every global layer.
+void addMuseQsaInvalidate(metal::CommandGraph &graph,
+                          const MuseQsaRuntimeBuffers &buffers,
+                          std::span<const SplashKvPage> pageEntries,
+                          bool clearAll = false);
+
+void flushMuseQsaInvalidations(metal::CommandGraph &graph,
+                               const MuseQsaRuntimeBuffers &buffers);
+
 void addMuseQsaCommit(metal::CommandGraph &graph,
                       const MuseQsaRuntimeBuffers &buffers,
                       const ops::LaneTable &basePageTables,

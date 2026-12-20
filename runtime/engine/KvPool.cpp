@@ -126,8 +126,10 @@ void KvPool::releasePage(uint32_t page, bool prefixOwner) {
   } else if (!--record.activeReferences) {
     markInactive(page);
   }
-  if (pageFree(page))
+  if (pageFree(page)) {
     markFree(page);
+    storage_.invalidatePages({&page, 1});
+  }
 }
 
 void KvPool::clearPage(uint32_t page) {
@@ -184,8 +186,13 @@ KvPageMoveResult KvPool::movePages(std::span<const uint32_t> pages, kv::PageForm
       insertFree(*page);
     throw;
   }
-  for (const kv::PageCopy &copy : moves.moved)
+  std::vector<uint32_t> freedFrom;
+  freedFrom.reserve(moves.moved.size());
+  for (const kv::PageCopy &copy : moves.moved) {
     moveReferences(copy);
+    freedFrom.push_back(copy.from);
+  }
+  if (!freedFrom.empty()) storage_.invalidatePages(freedFrom);
   return {std::move(moves)};
 }
 
@@ -338,8 +345,13 @@ KvPageMoves KvPool::compactExtent(std::span<const uint32_t> fixed, std::optional
   }
 
   storage_.copyPages(moves.moved);
-  for (const kv::PageCopy &copy : moves.moved)
+  std::vector<uint32_t> freedFrom;
+  freedFrom.reserve(moves.moved.size());
+  for (const kv::PageCopy &copy : moves.moved) {
     moveReferences(copy);
+    freedFrom.push_back(copy.from);
+  }
+  if (!freedFrom.empty()) storage_.invalidatePages(freedFrom);
   ++extentCompactions_;
   pagesMoved_ += moves.moved.size();
   return moves;

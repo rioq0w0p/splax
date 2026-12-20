@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -88,6 +89,11 @@ public:
   // Zeroes everything each page holds (spans()). std::out_of_range for a
   // page past the pool.
   void clearPages(std::span<const uint32_t> pages) override;
+  // Notifies any registered invalidation observer for `pages`.
+  void invalidatePages(std::span<const uint32_t> pages) override;
+  // Registers or clears the observer invoked with affected SplashKvPage
+  // entries whenever pages are freed, cleared, copied onto, or extent-released.
+  void observePageInvalidation(std::function<void(std::span<const SplashKvPage>)> observer);
   // Where each attention layer's K/V region sits in every extent, its slot's
   // region, by layer: a kernel reaches it through the table of the block
   // page that holds the layer (Layout::blockPage).
@@ -190,6 +196,8 @@ private:
   // (engine::Cache::startUnitRead), whose extent a reclaim may release while
   // the reader finds the base's spans, which it then leaves.
   mutable std::mutex records_;
+  mutable std::mutex invalidationMutex_;
+  std::function<void(std::span<const SplashKvPage>)> invalidationObserver_;
 };
 
 } // namespace splash::kv

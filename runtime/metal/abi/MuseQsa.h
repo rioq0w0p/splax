@@ -49,9 +49,14 @@ static_assert(MUSE_QSA_PAGE_BLOCKS == 8u, "32-token KV page holds 8 QSA 4-token 
 // (BF16 [8][128]) of one 32-token base KV page for one global layer.
 // Keyed by SplashKvPage so prefix-cached pages get immediate cache hits.
 struct MuseQsaPageSlot {
-  uint64_t tag;        // SplashKvPage (0 = empty)
+  uint64_t tag; // SplashKvPage (0 = empty)
+#ifdef __METAL_VERSION__
+  atomic_uint valid_mask; // bit b in 0..7 set iff block b in this page is populated
+  atomic_uint state;      // 0 = empty, 1 = exclusive in-flight, 2 = published idle, >= 3 = published with (state - 2) active writers
+#else
   uint32_t valid_mask; // bit b in 0..7 set iff block b in this page is populated
-  uint32_t state;      // 0 = empty, 1 = claiming in-flight, 2 = published
+  uint32_t state;      // 0 = empty, 1 = exclusive in-flight, 2 = published idle, >= 3 = published with (state - 2) active writers
+#endif
   uint16_t keys[MUSE_QSA_PAGE_BLOCKS * MUSE_QSA_HEAD_DIM];
 };
 
@@ -130,3 +135,16 @@ struct MuseQsaScoreSelectParams {
 
 static_assert(sizeof(MuseQsaScoreSelectParams) == 48 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "MuseQsaScoreSelectParams layout must match on both sides");
+
+#define MUSE_QSA_INVALIDATE_BATCH 256u
+
+struct MuseQsaInvalidateParams {
+  uint32_t count;             // number of valid page tags in pages[0..count-1] (<= MUSE_QSA_INVALIDATE_BATCH)
+  uint32_t num_global_layers;
+  uint32_t cache_sets;
+  uint32_t clear_all;         // 1 = clear every slot in the cache
+  SplashKvPage pages[MUSE_QSA_INVALIDATE_BATCH];
+};
+
+static_assert(sizeof(MuseQsaInvalidateParams) == 16 + 8 * MUSE_QSA_INVALIDATE_BATCH,
+              "MuseQsaInvalidateParams layout must match on both sides");

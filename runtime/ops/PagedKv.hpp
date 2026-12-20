@@ -186,6 +186,10 @@ public:
   // holds alone and that no command reaches yet (KvPool::clearPage).
   // std::logic_error, clearing nothing, for a page of an unallocated extent.
   virtual void clearPages(std::span<const uint32_t> pages) = 0;
+  // Notifies storage that `pages` have become free and may be reassigned
+  // (so sidecar page-address caches such as Muse QSA can invalidate stale
+  // entries). Default no-op for test storage.
+  virtual void invalidatePages(std::span<const uint32_t>) {}
 };
 
 // Shared cache format and execution limits; model dimensions live in Layout.

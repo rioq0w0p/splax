@@ -83,72 +83,152 @@ inline bfloat muse_qsa_rotate_partial(float value, uint pos, float theta, thread
   return bfloat(out);
 }
 
+struct MuseQsaClaimResult {
+  uint slot;      // 0xffffffffu if all 4 ways in the set are currently in-flight/pinned
+  bool exclusive; // true if caller owns state==1 (must transition 1->2); false if shared pin (state>=3, decrement)
+};
+
+inline SplashKvPage muse_qsa_load_tag(device MuseQsaPageSlot &slot) {
+  return *reinterpret_cast<device coherent(device) const SplashKvPage *>(&slot.tag);
+}
+
+inline void muse_qsa_store_tag(device MuseQsaPageSlot &slot, SplashKvPage page_entry) {
+  *reinterpret_cast<device coherent(device) SplashKvPage *>(&slot.tag) = page_entry;
+}
+
+inline bool muse_qsa_cas_exact(device atomic_uint *ptr, uint expected, uint desired) {
+  uint cur = expected;
+  while (cur == expected) {
+    if (atomic_compare_exchange_weak_explicit(ptr, &cur, desired,
+                                              memory_order_relaxed, memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Lookup or atomically claim a cache slot for `page_entry` across concurrent threadgroups
-// using 32-bit atomic_uint CAS on `state` (0 = empty, 1 = claiming, 2 = published).
-inline uint muse_qsa_claim_slot(device MuseQsaPageSlot *layer_cache, uint set_mask, SplashKvPage page_entry,
-                                bool reset_if_new_page, threadgroup uint &chosen_slot, uint tid) {
+// using 32-bit atomic_uint CAS on `state`:
+//   0    = empty
+//   1    = exclusive in-flight (inserting 0->1, evicting 2->1, or resetting 2->1)
+//   2    = published & idle (valid tag & valid_mask, eligible for eviction or pinning)
+//   >= 3 = published with (state - 2) active concurrent same-tag writers (eviction blocked)
+inline MuseQsaClaimResult muse_qsa_claim_slot(device MuseQsaPageSlot *layer_cache,
+                                              uint set_mask,
+                                              SplashKvPage page_entry,
+                                              bool reset_if_new_page,
+                                              threadgroup uint &chosen_slot,
+                                              threadgroup uint &chosen_exclusive,
+                                              uint tid) {
   if (tid == 0) {
     const uint set_idx = muse_qsa_hash_set(page_entry, set_mask);
     const uint base = set_idx * kWays;
     uint slot = 0xffffffffu;
-    bool fresh = false;
-    // 1. Check published ways from earlier dispatches (or earlier blocks in same commit threadgroup).
+    bool exclusive = false;
+
+    // 1. Check published ways (state >= 2) matching `page_entry`.
     for (uint w = 0; w < kWays; ++w) {
-      device atomic_uint *st_ptr = reinterpret_cast<device atomic_uint *>(&layer_cache[base + w].state);
-      if (atomic_load_explicit(st_ptr, memory_order_relaxed) == 2u && layer_cache[base + w].tag == page_entry) {
-        slot = base + w;
-        break;
-      }
-    }
-    // 2. Atomically reserve an empty way (state 0 -> 1) so concurrent pages in the same set claim disjoint ways.
-    if (slot == 0xffffffffu) {
-      for (uint w = 0; w < kWays; ++w) {
-        device atomic_uint *st_ptr = reinterpret_cast<device atomic_uint *>(&layer_cache[base + w].state);
-        uint expected = 0u;
-        while (expected == 0u) {
-          if (atomic_compare_exchange_weak_explicit(st_ptr, &expected, 1u,
+      device MuseQsaPageSlot &cand = layer_cache[base + w];
+      uint st = atomic_load_explicit(&cand.state, memory_order_relaxed);
+      if (st < 2u) continue;
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      if (muse_qsa_load_tag(cand) != page_entry) continue;
+
+      if (reset_if_new_page) {
+        // Exclusive reset via CAS 2 -> 1 so no concurrent evictor or writer can collide.
+        if (muse_qsa_cas_exact(&cand.state, 2u, 1u)) {
+          atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+          muse_qsa_store_tag(cand, page_entry);
+          atomic_store_explicit(&cand.valid_mask, 0u, memory_order_relaxed);
+          slot = base + w;
+          exclusive = true;
+          break;
+        }
+      } else {
+        // Shared same-tag update: pin via CAS st -> st + 1 (for st >= 2), then re-verify tag
+        // so an ABA eviction between initial check and pin cannot corrupt a newly evicted slot.
+        while (st >= 2u) {
+          if (atomic_compare_exchange_weak_explicit(&cand.state, &st, st + 1u,
                                                     memory_order_relaxed, memory_order_relaxed)) {
-            slot = base + w;
-            fresh = true;
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            if (muse_qsa_load_tag(cand) == page_entry) {
+              slot = base + w;
+              exclusive = false;
+            } else {
+              atomic_fetch_sub_explicit(&cand.state, 1u, memory_order_relaxed);
+            }
             break;
           }
         }
         if (slot != 0xffffffffu) break;
       }
     }
-    // 3. Set full: evict deterministic victim way.
+
+    // 2. Atomically reserve an empty way (state 0 -> 1) so concurrent pages claim disjoint ways.
     if (slot == 0xffffffffu) {
-      slot = base + muse_qsa_hash_way(page_entry);
-      fresh = true;
+      for (uint w = 0; w < kWays; ++w) {
+        device MuseQsaPageSlot &cand = layer_cache[base + w];
+        if (muse_qsa_cas_exact(&cand.state, 0u, 1u)) {
+          muse_qsa_store_tag(cand, page_entry);
+          atomic_store_explicit(&cand.valid_mask, 0u, memory_order_relaxed);
+          slot = base + w;
+          exclusive = true;
+          break;
+        }
+      }
     }
-    if (fresh) {
-      layer_cache[slot].tag = page_entry;
-      layer_cache[slot].valid_mask = 0u;
-    } else if (reset_if_new_page) {
-      layer_cache[slot].valid_mask = 0u;
+
+    // 3. Set full: atomically evict an idle published way via CAS (state 2 -> 1), probing
+    //    from the deterministic victim way so concurrent evictors claim disjoint ways.
+    if (slot == 0xffffffffu) {
+      const uint victim0 = muse_qsa_hash_way(page_entry);
+      for (uint probe = 0; probe < kWays; ++probe) {
+        const uint w = (victim0 + probe) & (kWays - 1u);
+        device MuseQsaPageSlot &cand = layer_cache[base + w];
+        if (muse_qsa_cas_exact(&cand.state, 2u, 1u)) {
+          muse_qsa_store_tag(cand, page_entry);
+          atomic_store_explicit(&cand.valid_mask, 0u, memory_order_relaxed);
+          slot = base + w;
+          exclusive = true;
+          break;
+        }
+      }
     }
+
     chosen_slot = slot;
+    chosen_exclusive = exclusive ? 1u : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  return chosen_slot;
+  return {chosen_slot, chosen_exclusive != 0u};
 }
 
-inline void muse_qsa_publish_slot(device MuseQsaPageSlot &slot, uint new_mask, uint tid) {
-  threadgroup_barrier(mem_flags::mem_device);
+inline void muse_qsa_publish_slot(device MuseQsaPageSlot &slot, uint new_mask, bool exclusive, uint tid) {
+  // Flush every thread's key stores to device scope before updating valid_mask and state.
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  threadgroup_barrier(mem_flags::mem_none);
   if (tid == 0) {
-    if (new_mask != 0u) slot.valid_mask |= new_mask;
-    device atomic_uint *st_ptr = reinterpret_cast<device atomic_uint *>(&slot.state);
-    atomic_store_explicit(st_ptr, 2u, memory_order_relaxed);
+    if (new_mask != 0u) {
+      atomic_fetch_or_explicit(&slot.valid_mask, new_mask, memory_order_relaxed);
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    if (exclusive) {
+      atomic_store_explicit(&slot.state, 2u, memory_order_relaxed);
+    } else {
+      atomic_fetch_sub_explicit(&slot.state, 1u, memory_order_relaxed);
+    }
   }
 }
 
 // Read-only cache lookup for `page_entry`; returns slot index or 0xffffffffu on miss.
-inline uint muse_qsa_find_slot(device const MuseQsaPageSlot *layer_cache, uint set_mask, SplashKvPage page_entry) {
+inline uint muse_qsa_find_slot(device MuseQsaPageSlot *layer_cache, uint set_mask, SplashKvPage page_entry) {
   if (page_entry == SPLASH_KV_PAGE_ABSENT) return 0xffffffffu;
   const uint set_idx = muse_qsa_hash_set(page_entry, set_mask);
   const uint base = set_idx * kWays;
   for (uint w = 0; w < kWays; ++w) {
-    if (layer_cache[base + w].tag == page_entry) return base + w;
+    if (atomic_load_explicit(&layer_cache[base + w].state, memory_order_relaxed) == 2u &&
+        layer_cache[base + w].tag == page_entry) {
+      return base + w;
+    }
   }
   return 0xffffffffu;
 }
@@ -206,6 +286,7 @@ kernel void muse_qsa_pool_prefill(device const bfloat *qsa_keys [[buffer(0)]],
   threadgroup float scratch[4];
   threadgroup float rot_buf[kDim];
   threadgroup uint chosen_slot;
+  threadgroup uint chosen_exclusive;
   const uint s = group.z;
   if (s >= p.sequences) return;
   const uint page = p.page_begin[s] + group.x;
@@ -222,8 +303,11 @@ kernel void muse_qsa_pool_prefill(device const bfloat *qsa_keys [[buffer(0)]],
   const uint set_mask = p.cache_sets - 1u;
   device MuseQsaPageSlot *layer_cache = cache + ulong(p.layer_slot) * p.cache_sets * kWays;
   const bool reset_page = (first_pos <= page_first_tok);
-  const uint slot_idx = muse_qsa_claim_slot(layer_cache, set_mask, page_entry, reset_page, chosen_slot, tid);
-  device MuseQsaPageSlot &slot = layer_cache[slot_idx];
+  const MuseQsaClaimResult claim =
+      muse_qsa_claim_slot(layer_cache, set_mask, page_entry, reset_page, chosen_slot, chosen_exclusive, tid);
+  if (claim.slot == 0xffffffffu) return;
+  device MuseQsaPageSlot &slot = layer_cache[claim.slot];
+  device coherent(device) ushort *slot_keys = reinterpret_cast<device coherent(device) ushort *>(slot.keys);
 
   const ulong pending_base = (ulong(p.lane_id[s]) * p.num_global_layers + p.layer_slot) * kPending * kDim;
   uint new_mask = 0u;
@@ -243,10 +327,10 @@ kernel void muse_qsa_pool_prefill(device const bfloat *qsa_keys [[buffer(0)]],
     const float mean = sum * (1.0f / float(kBlock));
     const float scale = muse_qsa_rms_scale(mean, SPLASH_RMS_EPSILON, scratch, lane, sg);
     const bfloat rotated = muse_qsa_rotate_partial(mean * scale * k_norm[tid], blk_first, p.rope_theta, rot_buf, tid);
-    slot.keys[b_in_page * kDim + tid] = as_type<ushort>(rotated);
+    slot_keys[b_in_page * kDim + tid] = as_type<ushort>(rotated);
     new_mask |= (1u << b_in_page);
   }
-  muse_qsa_publish_slot(slot, new_mask, tid);
+  muse_qsa_publish_slot(slot, new_mask, claim.exclusive, tid);
 }
 
 // 3. Update pending raw keys after a prefill chunk for every sequence.
@@ -344,6 +428,7 @@ kernel void muse_qsa_commit_tree(device const bfloat *all_qsa_keys [[buffer(0)]]
                                  uint2 group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   threadgroup uint chosen_slot;
+  threadgroup uint chosen_exclusive;
   const uint layer_slot = group.x;
   const uint b = group.y;
   if (layer_slot >= p.num_global_layers || b >= p.lanes) return;
@@ -372,11 +457,15 @@ kernel void muse_qsa_commit_tree(device const bfloat *all_qsa_keys [[buffer(0)]]
       const SplashKvPage page_entry = page_table[page];
       if (page_entry != SPLASH_KV_PAGE_ABSENT) {
         const bool reset_page = (b_in_page == 0u);
-        const uint slot_idx = muse_qsa_claim_slot(layer_cache, set_mask, page_entry, reset_page, chosen_slot, tid);
-        device MuseQsaPageSlot &slot = layer_cache[slot_idx];
-        slot.keys[b_in_page * kDim + tid] = as_type<ushort>(all_block_keys[(layer_row_base + r_idx) * kDim + tid]);
-        muse_qsa_publish_slot(slot, 1u << b_in_page, tid);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const MuseQsaClaimResult claim =
+            muse_qsa_claim_slot(layer_cache, set_mask, page_entry, reset_page, chosen_slot, chosen_exclusive, tid);
+        if (claim.slot != 0xffffffffu) {
+          device MuseQsaPageSlot &slot = layer_cache[claim.slot];
+          device coherent(device) ushort *slot_keys = reinterpret_cast<device coherent(device) ushort *>(slot.keys);
+          slot_keys[b_in_page * kDim + tid] = as_type<ushort>(all_block_keys[(layer_row_base + r_idx) * kDim + tid]);
+          muse_qsa_publish_slot(slot, 1u << b_in_page, claim.exclusive, tid);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
       }
     }
     if (pos >= open && pos < end_pos) {
@@ -407,7 +496,7 @@ kernel void muse_qsa_commit_tree(device const bfloat *all_qsa_keys [[buffer(0)]]
 //    Each threadgroup handles 1 query row and 32 blocks (8 simdgroups x 4 blocks/sg).
 // Grid: (block_tiles, batch_rows, sequences), Threads: (256, 1, 1).
 kernel void muse_qsa_score(device const bfloat *qsa_queries [[buffer(0)]],
-                           device const MuseQsaPageSlot *cache [[buffer(1)]],
+                           device MuseQsaPageSlot *cache [[buffer(1)]],
                            device const bfloat *block_keys [[buffer(2)]],
                            device const SplashTreeRow *tree [[buffer(3)]],
                            device const SplashLaneRows *layout [[buffer(4)]],
@@ -449,7 +538,7 @@ kernel void muse_qsa_score(device const bfloat *qsa_queries [[buffer(0)]],
 
   // Resolve the 4 page slots covered by [block0, block0 + 32) once per threadgroup.
   device const SplashKvPage *page_table = splash_lane_buffer<const SplashKvPage>(page_tables, s);
-  device const MuseQsaPageSlot *layer_cache = cache + ulong(p.layer_slot) * p.cache_sets * kWays;
+  device MuseQsaPageSlot *layer_cache = cache + ulong(p.layer_slot) * p.cache_sets * kWays;
   const uint set_mask = p.cache_sets - 1u;
   constexpr uint kTilePages = MUSE_QSA_SCORE_BLOCKS / kPageBlocks;
   if (tid < kTilePages) {
@@ -503,7 +592,8 @@ kernel void muse_qsa_score(device const bfloat *qsa_queries [[buffer(0)]],
       const uint pg_rel = local_blk / kPageBlocks;
       const uint b_in_page = blk % kPageBlocks;
       const uint slot_idx = page_slots[pg_rel];
-      if (slot_idx != 0xffffffffu && ((layer_cache[slot_idx].valid_mask >> b_in_page) & 1u)) {
+      if (slot_idx != 0xffffffffu &&
+          ((atomic_load_explicit(&layer_cache[slot_idx].valid_mask, memory_order_relaxed) >> b_in_page) & 1u)) {
         device const bfloat *kp = reinterpret_cast<device const bfloat *>(
             layer_cache[slot_idx].keys + b_in_page * kDim);
         k_vec = float4(kp[d0], kp[d0 + 1], kp[d0 + 2], kp[d0 + 3]);
@@ -704,6 +794,39 @@ kernel void muse_qsa_select(device const float *scores [[buffer(0)]],
         }
       }
       row_masks[row] = rmask;
+    }
+  }
+}
+
+// 8. Invalidate QSA cache slots for freed, cleared, copied, or extent-released KV pages
+//    across all global layers so reused page IDs/addresses never return stale block keys.
+//    - clear_all == 1: Grid = ((total_slots + 255) / 256, 1, 1), Threads = (256, 1, 1).
+//    - clear_all == 0: Grid = (num_global_layers, 1, 1), Threads = (MUSE_QSA_INVALIDATE_BATCH, 1, 1).
+kernel void muse_qsa_invalidate(device MuseQsaPageSlot *cache [[buffer(0)]],
+                                constant MuseQsaInvalidateParams &p [[buffer(1)]],
+                                uint group_x [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint gid [[thread_position_in_grid]]) {
+  if (p.clear_all != 0u) {
+    const ulong total_slots = ulong(p.num_global_layers) * p.cache_sets * kWays;
+    if (ulong(gid) >= total_slots) return;
+    cache[gid].tag = SPLASH_KV_PAGE_ABSENT;
+    atomic_store_explicit(&cache[gid].valid_mask, 0u, memory_order_relaxed);
+    atomic_store_explicit(&cache[gid].state, 0u, memory_order_relaxed);
+    return;
+  }
+  const uint layer_slot = group_x;
+  if (layer_slot >= p.num_global_layers || tid >= p.count) return;
+  const SplashKvPage page_entry = p.pages[tid];
+  if (page_entry == SPLASH_KV_PAGE_ABSENT) return;
+  device MuseQsaPageSlot *layer_cache = cache + ulong(layer_slot) * p.cache_sets * kWays;
+  const uint set_mask = p.cache_sets - 1u;
+  const uint base = muse_qsa_hash_set(page_entry, set_mask) * kWays;
+  for (uint w = 0; w < kWays; ++w) {
+    if (layer_cache[base + w].tag == page_entry) {
+      layer_cache[base + w].tag = SPLASH_KV_PAGE_ABSENT;
+      atomic_store_explicit(&layer_cache[base + w].valid_mask, 0u, memory_order_relaxed);
+      atomic_store_explicit(&layer_cache[base + w].state, 0u, memory_order_relaxed);
     }
   }
 }

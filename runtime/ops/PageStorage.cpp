@@ -136,6 +136,21 @@ void PageStorage::releaseExtent(uint32_t extent) {
         const std::lock_guard lock(records_);
         released = std::exchange(record, {});
     }
+    if (released.form != PageForm::Index && released.address != 0) {
+        std::function<void(std::span<const SplashKvPage>)> observer;
+        {
+            const std::lock_guard lock(invalidationMutex_);
+            observer = invalidationObserver_;
+        }
+        if (observer) {
+            std::vector<SplashKvPage> entries;
+            entries.reserve(extentPages_);
+            for (uint32_t index = 0; index < extentPages_; ++index) {
+                entries.push_back(splash_kv_page_entry(released.address, index));
+            }
+            observer(entries);
+        }
+    }
 }
 
 void PageStorage::copyPages(std::span<const PageCopy> copies) {
@@ -159,6 +174,12 @@ void PageStorage::copyPages(std::span<const PageCopy> copies) {
                         source[tensor].size());
         }
     }
+    if (!copies.empty()) {
+        std::vector<uint32_t> destinations;
+        destinations.reserve(copies.size());
+        for (const PageCopy &copy : copies) destinations.push_back(copy.to);
+        invalidatePages(destinations);
+    }
 }
 
 void PageStorage::clearPages(std::span<const uint32_t> pages) {
@@ -172,6 +193,34 @@ void PageStorage::clearPages(std::span<const uint32_t> pages) {
         for (const std::span<std::byte> tensor : spans(page))
             std::memset(tensor.data(), 0, tensor.size());
     }
+    invalidatePages(pages);
+}
+
+void PageStorage::observePageInvalidation(std::function<void(std::span<const SplashKvPage>)> observer) {
+    const std::lock_guard lock(invalidationMutex_);
+    invalidationObserver_ = std::move(observer);
+}
+
+void PageStorage::invalidatePages(std::span<const uint32_t> pages) {
+    if (pages.empty()) return;
+    std::function<void(std::span<const SplashKvPage>)> observer;
+    {
+        const std::lock_guard lock(invalidationMutex_);
+        observer = invalidationObserver_;
+    }
+    if (!observer) return;
+    std::vector<SplashKvPage> entries;
+    entries.reserve(pages.size());
+    {
+        const std::lock_guard lock(records_);
+        for (const uint32_t page : pages) {
+            if (page >= pageCount_) continue;
+            const Extent &extent = extents_[page / extentPages_];
+            if (!extent.buffer || extent.form == PageForm::Index || extent.address == 0) continue;
+            entries.push_back(splash_kv_page_entry(extent.address, page % extentPages_));
+        }
+    }
+    if (!entries.empty()) observer(entries);
 }
 
 uint32_t PageStorage::indexOffset(uint32_t layer) const {

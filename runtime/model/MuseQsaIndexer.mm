@@ -288,12 +288,97 @@ std::vector<metal::MetalBuffer> MuseQsaRuntimeBuffers::buffers() const {
 void MuseQsaRuntimeBuffers::resetCacheAndPending() {
   if (cache && cache.contents()) std::memset(cache.contents(), 0, cache.sizeBytes());
   if (pending && pending.contents()) std::memset(pending.contents(), 0, pending.sizeBytes());
+  if (invalidations) {
+    const std::lock_guard lock(invalidations->mutex);
+    invalidations->pages.clear();
+    invalidations->clearAll = false;
+  }
+}
+
+void MuseQsaRuntimeBuffers::queuePageInvalidation(SplashKvPage pageEntry) const {
+  if (pageEntry == SPLASH_KV_PAGE_ABSENT) return;
+  queuePageInvalidations(std::span<const SplashKvPage>(&pageEntry, 1));
+}
+
+void MuseQsaRuntimeBuffers::queuePageInvalidations(std::span<const SplashKvPage> pageEntries) const {
+  if (!invalidations || pageEntries.empty()) return;
+  const uint64_t slotLimit = uint64_t{sizes.cacheSets} * MUSE_QSA_CACHE_WAYS;
+  const std::lock_guard lock(invalidations->mutex);
+  if (invalidations->clearAll) return;
+  for (const SplashKvPage entry : pageEntries) {
+    if (entry != SPLASH_KV_PAGE_ABSENT) invalidations->pages.push_back(entry);
+  }
+  if (slotLimit > 0 && invalidations->pages.size() >= slotLimit) {
+    invalidations->clearAll = true;
+    invalidations->pages.clear();
+  }
+}
+
+void addMuseQsaInvalidate(metal::CommandGraph &graph,
+                          const MuseQsaRuntimeBuffers &buffers,
+                          std::span<const SplashKvPage> pageEntries,
+                          bool clearAll) {
+  if (!buffers) return;
+  const MuseQsaAllocationSizes &sz = buffers.sizes;
+  if (clearAll) {
+    MuseQsaInvalidateParams params{};
+    params.num_global_layers = sz.globalLayers;
+    params.cache_sets = sz.cacheSets;
+    params.clear_all = 1u;
+    const uint64_t totalSlots = uint64_t{sz.globalLayers} * sz.cacheSets * MUSE_QSA_CACHE_WAYS;
+    const uint32_t groups = static_cast<uint32_t>((totalSlots + 255u) / 256u);
+    if (groups > 0) {
+      graph.add("muse_qsa_invalidate", {buffers.cache}, params, {groups, 1, 1}, {256u, 1, 1});
+    }
+    return;
+  }
+  if (pageEntries.empty()) return;
+  std::vector<SplashKvPage> unique;
+  unique.reserve(pageEntries.size());
+  for (const SplashKvPage entry : pageEntries) {
+    if (entry != SPLASH_KV_PAGE_ABSENT) unique.push_back(entry);
+  }
+  if (unique.empty()) return;
+  std::sort(unique.begin(), unique.end());
+  unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+  if (unique.size() >= uint64_t{sz.cacheSets} * MUSE_QSA_CACHE_WAYS) {
+    addMuseQsaInvalidate(graph, buffers, {}, true);
+    return;
+  }
+  for (size_t offset = 0; offset < unique.size(); offset += MUSE_QSA_INVALIDATE_BATCH) {
+    const uint32_t batch = static_cast<uint32_t>(
+        std::min<size_t>(MUSE_QSA_INVALIDATE_BATCH, unique.size() - offset));
+    MuseQsaInvalidateParams params{};
+    params.count = batch;
+    params.num_global_layers = sz.globalLayers;
+    params.cache_sets = sz.cacheSets;
+    params.clear_all = 0u;
+    for (uint32_t i = 0; i < batch; ++i) params.pages[i] = unique[offset + i];
+    graph.add("muse_qsa_invalidate", {buffers.cache}, params, {sz.globalLayers, 1, 1},
+              {MUSE_QSA_INVALIDATE_BATCH, 1, 1});
+  }
+}
+
+void flushMuseQsaInvalidations(metal::CommandGraph &graph, const MuseQsaRuntimeBuffers &buffers) {
+  if (!buffers || !buffers.invalidations) return;
+  std::vector<SplashKvPage> pages;
+  bool clearAll = false;
+  {
+    const std::lock_guard lock(buffers.invalidations->mutex);
+    clearAll = buffers.invalidations->clearAll;
+    buffers.invalidations->clearAll = false;
+    pages.swap(buffers.invalidations->pages);
+  }
+  if (clearAll || !pages.empty()) {
+    addMuseQsaInvalidate(graph, buffers, pages, clearAll);
+  }
 }
 
 MuseQsaRuntimeBuffers allocateMuseQsaBuffers(metal::MetalBackend &backend, const MuseQsaAllocationSizes &sizes) {
   MuseQsaRuntimeBuffers b;
   b.sizes = sizes;
   if (!sizes.cacheBytes) return b;
+  b.invalidations = std::make_shared<MuseQsaInvalidationQueue>();
   b.cache = backend.allocateBuffer(sizes.cacheBytes, metal::BufferStorage::Shared, "muse-qsa-cache");
   b.pending = backend.allocateBuffer(sizes.pendingBytes, metal::BufferStorage::Shared, "muse-qsa-pending");
   b.projQuery = backend.allocateBuffer(sizes.projQueryBytes, metal::BufferStorage::Private, "muse-qsa-proj-q");
@@ -327,6 +412,7 @@ std::vector<ops::AttentionBlocks> addMuseQsaStep(
     bool isDecode) {
   if (!weights || !buffers || globalSlot >= weights.layers.size() || sequences.empty() || !totalRows)
     return {};
+  flushMuseQsaInvalidations(graph, buffers);
   const MuseQsaLayerWeights &lw = weights.layers[globalSlot];
   const MuseQsaAllocationSizes &sz = buffers.sizes;
 
@@ -506,6 +592,7 @@ void addMuseQsaCommit(metal::CommandGraph &graph,
                       std::span<const uint32_t> laneIds,
                       std::span<const uint32_t> firstPositions) {
   if (!buffers || laneIds.empty()) return;
+  flushMuseQsaInvalidations(graph, buffers);
   const MuseQsaAllocationSizes &sz = buffers.sizes;
   MuseQsaCommitParams params{
       .lanes = static_cast<uint32_t>(laneIds.size()),

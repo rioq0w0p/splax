@@ -54,6 +54,10 @@ public:
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
   void writeScratchConstants() override;
+  [[nodiscard]] bool observesKvPageInvalidations() const noexcept override { return static_cast<bool>(qsaBuffers_); }
+  void invalidateKvPages(std::span<const SplashKvPage> pages) override {
+    if (qsaBuffers_) qsaBuffers_.queuePageInvalidations(pages);
+  }
 
 private:
   // The shared prefill's layer loop runs the family's
