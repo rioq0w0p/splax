@@ -328,10 +328,12 @@ void testRefusals() {
     rejects([&] { static_cast<void>(parse(model, arguments)); }, expected,
             "the engine read a command line it must refuse");
   };
+  require(parse(model, {"auto", "auto", "--kv-format", "hybrid-q4"}).kvFormat == kv::Format::HybridQ4,
+          "--kv-format hybrid-q4 was not read");
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16 or nvfp4");
+          "--kv-format requires int8, bf16, nvfp4 or hybrid-q4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16 or nvfp4");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or hybrid-q4");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");

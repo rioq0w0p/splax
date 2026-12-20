@@ -241,12 +241,56 @@ void testZeroAndInvalidInputs() {
 
 } // namespace
 
+void testHybridQ4() {
+  require(parseFormat("hybrid-q4") == Format::HybridQ4, "hybrid-q4 did not parse");
+  require(formatName(Format::HybridQ4) == "hybrid-q4", "Format::HybridQ4 name mismatch");
+  // Non-windowed layout must reject HybridQ4.
+  require(!Layout{12, 2, 128, Format::HybridQ4}.valid(), "non-windowed HybridQ4 must be invalid");
+  // Muse Glimmer 1.5: 52 layers = 39 SWA (window 2047) + 13 Global NoPE.
+  uint64_t sliding = 0;
+  for (uint32_t layer = 0; layer < 52; ++layer)
+    if (layer % 4 != 3) sliding |= uint64_t{1} << layer;
+  const Layout muse = Layout{52, 2, 128, Format::Int8, 0, false, 2047, sliding}.withFormat(Format::HybridQ4);
+  require(muse.valid() && muse.hybrid() && muse.pageMajor(), "Muse Glimmer hybrid-q4 layout invalid");
+  require(muse.pageSlots() == 13, "Muse Glimmer hybrid-q4 should hold 13 global slots per base page");
+  require(muse.bytesPerLayerPage(Component::Base) == 9'216, "global NVFP4 layer page should be 9,216 B");
+  require(muse.bytesPerLayerPage(Component::Window) == 32'768, "window BF16 layer page should be 32,768 B");
+  require(muse.bytesPerModelPage() == 13 * 9'216, "Muse Glimmer hybrid-q4 page should be 119,808 B (117 KiB)");
+  require(muse.windowSlotsPerPage() == 3, "3 BF16 SWA layers fit per 117 KiB page");
+  require(muse.windowUnitPages() == 13 && muse.blockPages() == 14, "39 SWA layers take 13 window pages + 1 base");
+  require(muse.extentAlignmentPages() == 64, "117 KiB pages align to 64 KiB every 64 pages");
+  // Verify every layer maps to a unique (blockPage, slot) in bounds and with the right component format.
+  for (uint32_t layer = 0; layer < 52; ++layer) {
+    const bool swa = (layer % 4) != 3;
+    require(muse.windowed(layer) == swa, "Muse Glimmer layer window bit mismatch");
+    require(muse.layerFormat(layer) == (swa ? Format::BFloat16 : Format::Nvfp4), "layer format mismatch");
+    const Layout eff = muse.layerLayout(layer);
+    require(eff.valid() && eff.format == (swa ? Format::BFloat16 : Format::Nvfp4) &&
+                eff.valuesTokenMajor == !swa,
+            "layer effective layout mismatch");
+    const uint32_t bp = muse.blockPage(layer), sl = muse.slot(layer);
+    require((bp == 0) == !swa && bp < muse.blockPages() && sl < muse.usedSlots(bp),
+            "layer blockPage/slot out of range");
+  }
+  // 1M context global KV = 32,768 base pages (~3.656 GiB) + 65-block SWA window (~0.094 GiB) < 3.8 GiB.
+  const uint64_t global1M = uint64_t{1'048'576 / kPageTokens} * muse.bytesPerModelPage();
+  const uint64_t swaWindow = uint64_t{muse.windowPages() + 1} * muse.windowUnitPages() * muse.bytesPerModelPage();
+  require(global1M == 3'925'868'544ULL && global1M + swaWindow < 4'100'000'000ULL,
+          "1M context hybrid-q4 KV footprint out of expected ~3.75 GiB range");
+  // Shallow 8-layer fixture (2 global + 6 SWA): page expands to at least 1 BF16 layer (32 KiB).
+  const Layout shallow = Layout{8, 2, 128, Format::Int8, 0, false, 2047, 0b0111'0111}.withFormat(Format::HybridQ4);
+  require(shallow.valid() && shallow.bytesPerModelPage() == 32'768 && shallow.windowSlotsPerPage() == 1 &&
+              shallow.windowUnitPages() == 6 && shallow.blockPages() == 7,
+          "shallow 8-layer hybrid-q4 layout mismatch");
+}
+
 int main() {
   try {
     testByteAccounting();
     testWindows();
     testLayouts();
     testBFloat16();
+    testHybridQ4();
     testQuantization(kPageTokens);
     testQuantization(17);
     testZeroAndInvalidInputs();

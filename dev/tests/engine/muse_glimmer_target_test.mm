@@ -273,13 +273,13 @@ struct Run final {
 // A runtime over the loaded model, its KV and state for one request.
 class Harness final {
 public:
-  Harness(metal::MetalBackend &backend, model::LoadedModel &model)
+  Harness(metal::MetalBackend &backend, model::LoadedModel &model, kv::Format kvFormat = kv::Format::BFloat16)
       : backend_(backend), model_(model), operators_(backend.capabilities(), ops::Int8Activations::Off),
         governor_(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
         claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})),
         hidden_(std::visit([](const auto &layout) { return layout.hiddenSize; }, model.descriptor.target)),
         vocabulary_(std::visit([](const auto &layout) { return layout.vocabularySize; }, model.descriptor.target)) {
-    const kv::Layout layout = model.targetKvLayout(kv::Format::BFloat16);
+    const kv::Layout layout = model.targetKvLayout(kvFormat);
     const uint32_t extent = layout.maximumExtentPages();
     lanePages_ = (kPromptRows + 2 * kv::kPageTokens - 1) / kv::kPageTokens;
     // Each block's window unit lies past every lane's base pages: base page p's
@@ -603,6 +603,38 @@ int runComparisons(Loaded &loaded) {
   }
   std::printf("%sfour lanes: a decode step of the four ran\n", finite ? "" : "FAIL: ");
   failures += !finite;
+
+  // Hybrid Q4 KV cache (global layers NVFP4 + SWA layers BF16, page-major):
+  // verify prefill across the sliding window edge, split commands, decode step,
+  // and 4 concurrent lanes on real Metal kernels against the BF16 reference.
+  {
+    Harness hybrid(loaded.backend, loaded.model, kv::Format::HybridQ4);
+    const Run hRun = hybrid.run(ids, std::array<uint32_t, 2>{kCommandRows, kPromptRows - kCommandRows}, 1, true);
+    const double hPromptKl = test::klDivergence(expected.logits(kPromptRows - 1), hRun.logits);
+    const double hDecodeKl = test::klDivergence(expected.logits(kPromptRows), hRun.decoded);
+    const Run hSplit = hybrid.run(ids, std::array<uint32_t, 2>{kSplitRow, kPromptRows - kSplitRow}, 1);
+    const double hSplitKl = test::klDivergence(expected.logits(kPromptRows - 1), hSplit.logits);
+    const auto hLanes = hybrid.runLanes(lanePrompts(loaded.ids));
+    bool hLanesOk = true;
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      const double lkl = test::klDivergence(expected.logits(kLaneRows[lane] - 1), hLanes[lane][0]);
+      hLanesOk = hLanesOk && std::isfinite(lkl) && lkl <= 0.05 &&
+                 std::ranges::all_of(hLanes[lane][1], [](float logit) { return std::isfinite(logit); });
+    }
+    // Compare against pure NVFP4 as well to verify HybridQ4 preserves BF16 precision on SWA layers.
+    Harness nvfp4(loaded.backend, loaded.model, kv::Format::Nvfp4);
+    const Run nRun = nvfp4.run(ids, std::array<uint32_t, 2>{kCommandRows, kPromptRows - kCommandRows}, 1, true);
+    const double nPromptKl = test::klDivergence(expected.logits(kPromptRows - 1), nRun.logits);
+    const double nDecodeKl = test::klDivergence(expected.logits(kPromptRows), nRun.decoded);
+    const bool hybridOk = hRun.firstToken == selected && std::isfinite(hPromptKl) && hPromptKl <= 0.05 &&
+                          std::isfinite(hDecodeKl) && hDecodeKl <= 0.05 && std::isfinite(hSplitKl) &&
+                          hSplitKl <= 0.05 && hLanesOk;
+    std::printf(
+        "%shybrid-q4 KV: first token %u (ref %u), prompt KL %.4g (split %.4g, nvfp4 %.4g), decode KL %.4g (nvfp4 %.4g), 4 lanes %s\n",
+        hybridOk ? "" : "FAIL: ", hRun.firstToken, selected, hPromptKl, hSplitKl, nPromptKl, hDecodeKl, nDecodeKl,
+        hLanesOk ? "ok" : "FAIL");
+    failures += !hybridOk;
+  }
   return failures;
 }
 

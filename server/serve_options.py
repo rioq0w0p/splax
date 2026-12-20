@@ -822,12 +822,14 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16", "nvfp4"),
+            choices=("int8", "bf16", "nvfp4", "hybrid-q4"),
             default="int8",
             help="target KV cache storage (default: int8); bf16 uses about "
             "twice the memory; nvfp4 (Qwen4-35B-A3B, Muse Glimmer 1.5) stores the "
             "4-bit KV the model was trained with, in about 0.58 times int8's "
-            "memory",
+            "memory; hybrid-q4 (Muse Glimmer 1.5) stores the 13 global layers in "
+            "4-bit NVFP4 and the 39 sliding-window layers in BF16 (preserving BF16 "
+            "quality while fitting 1M context in ~3.75 GiB)",
         ),
         engine=EngineArgument("--kv-format"),
     ),

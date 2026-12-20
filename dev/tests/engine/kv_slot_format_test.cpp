@@ -356,10 +356,42 @@ void testRejections() {
 
 } // namespace
 
+void testHybridQ4Slots() {
+  uint64_t sliding = 0;
+  for (uint32_t layer = 0; layer < 52; ++layer)
+    if (layer % 4 != 3) sliding |= uint64_t{1} << layer;
+  const kv::Layout muse = kv::Layout{52, 2, 128, kv::Format::Int8, 0, false, 2047, sliding}.withFormat(kv::Format::HybridQ4);
+  const SlotFormat format(muse);
+  require(format.version() == 0, "windowed HybridQ4 uses slot format version 0");
+  require(format.payloadBytes(kv::Component::Base) == 13 * 9'216, "HybridQ4 Base payload bytes mismatch");
+  require(format.payloadBytes(kv::Component::Window) == 39 * 32'768, "HybridQ4 Window payload bytes mismatch");
+  const uint32_t bp = muse.blockPages();
+  test::HostKvPages source(muse, bp), dest(muse, bp);
+  std::vector<uint32_t> block(bp);
+  for (uint32_t i = 0; i < bp; ++i) {
+    block[i] = i;
+    source.fill(i, 700 + i * 19);
+  }
+  for (const kv::Component component : {kv::Component::Base, kv::Component::Window}) {
+    const auto spans = format.transferSpans(source, block, component);
+    std::vector<std::byte> payload;
+    for (const auto span : spans) payload.insert(payload.end(), span.begin(), span.end());
+    require(payload.size() == format.payloadBytes(component), "HybridQ4 transfer payload length mismatch");
+    format.scatterPage(payload, dest, block, component);
+  }
+  for (uint32_t layer = 0; layer < 52; ++layer) {
+    const auto s = source.layerSpans(block[muse.blockPage(layer)], layer);
+    const auto d = dest.layerSpans(block[muse.blockPage(layer)], layer);
+    for (uint32_t t = 0; t < 4; ++t)
+      require(std::ranges::equal(s[t], d[t]), "HybridQ4 layer span round-trip mismatch");
+  }
+}
+
 int main() {
   try {
     testFlashNextSlots();
     testQwen4Nvfp4Slots();
+    testHybridQ4Slots();
     testPitchRule();
     testUnspillableLayouts();
     testTransfersAndScatters();

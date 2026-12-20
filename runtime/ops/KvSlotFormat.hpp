@@ -136,11 +136,14 @@ private:
 template <class Span>
 std::vector<Span> SlotFormat::componentSpans(std::vector<Span> spans, Component component) const {
   // A layer's tensors in a block's spans: keys and values, and their
-  // scales where the format has them.
-  const uint64_t tensors = layout_.scaleBytesPerLayerPage() ? 4 : 2;
-  const auto first = static_cast<std::ptrdiff_t>(std::min<uint64_t>(layout_.pageSlots() * tensors, spans.size()));
-  const auto last = static_cast<std::ptrdiff_t>(
-      std::min<uint64_t>(uint64_t{layout_.attentionLayers} * tensors, spans.size()));
+  // scales where the component's format has them.
+  const uint64_t baseTensors = layout_.scaleBytesPerLayerPage(Component::Base) ? 4 : 2;
+  const uint64_t windowTensors = layout_.scaleBytesPerLayerPage(Component::Window) ? 4 : 2;
+  const auto first = static_cast<std::ptrdiff_t>(std::min<uint64_t>(layout_.pageSlots() * baseTensors, spans.size()));
+  const auto last = static_cast<std::ptrdiff_t>(std::min<uint64_t>(
+      uint64_t{layout_.pageSlots()} * baseTensors +
+          uint64_t{layout_.attentionLayers - layout_.pageSlots()} * windowTensors,
+      spans.size()));
   if (component == Component::Window)
     return {spans.begin() + first, spans.begin() + last};
   spans.erase(spans.begin() + first, spans.begin() + last);

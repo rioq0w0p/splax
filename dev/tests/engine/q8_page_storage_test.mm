@@ -689,6 +689,61 @@ void run(const std::string &metallib) {
     indexPagesHoldOnlyTheirIndex(backend, governor);
     windowedLayersTakeTheirBlocksPages(backend, governor);
     nvfp4PagesHoldTheirPlanes(backend, governor);
+    {
+        uint64_t sliding = 0;
+        for (uint32_t layer = 0; layer < 52; ++layer)
+            if (layer % 4 != 3) sliding |= uint64_t{1} << layer;
+        const kv::Layout hybridLayout =
+            kv::Layout{52, 2, 128, kv::Format::Int8, 0, false, 2047, sliding}.withFormat(kv::Format::HybridQ4);
+        const uint32_t extent = hybridLayout.minimumExtentPages();
+        kv::PageStorage hybrid(backend, governor.allocationAdmission(), hybridLayout, 2 * extent, extent);
+        require(hybrid.allocateExtent(0) && hybrid.allocateExtent(1), "hybrid-q4 extent allocation failed");
+        require(hybrid.layers().size() == 52, "hybrid-q4 should expose 52 SplashKvLayer placements");
+        for (uint32_t layer = 0; layer < 52; ++layer) {
+            const SplashKvLayer kv = hybrid.layers()[layer];
+            require((kv.extent_pages & SPLASH_KV_LAYER_PAGE_MAJOR) != 0 &&
+                        (kv.extent_pages & ~SPLASH_KV_LAYER_PAGE_MAJOR) == hybridLayout.bytesPerModelPage(),
+                    "hybrid-q4 SplashKvLayer must encode page-major stride");
+            const uint32_t expectedOffset =
+                hybridLayout.slot(layer) *
+                static_cast<uint32_t>(hybridLayout.bytesPerLayerPage(
+                    hybridLayout.windowed(layer) ? kv::Component::Window : kv::Component::Base));
+            require(kv.offset == expectedOffset, "hybrid-q4 SplashKvLayer slot offset mismatch");
+        }
+        // Fill a full block (1 base + 13 window pages) across extent 0 and verify non-overlapping spans + copyPages + clearPages.
+        std::vector<uint32_t> block(hybridLayout.blockPages());
+        for (uint32_t i = 0; i < hybridLayout.blockPages(); ++i) block[i] = i;
+        uint64_t totalBlockBytes = 0;
+        for (uint32_t layer = 0; layer < 52; ++layer) {
+            const auto spans = hybrid.layerSpans(block[hybridLayout.blockPage(layer)], layer);
+            const std::byte tag = static_cast<std::byte>(0x20 + layer);
+            for (const auto span : spans) {
+                totalBlockBytes += span.size();
+                std::fill(span.begin(), span.end(), tag);
+            }
+        }
+        require(totalBlockBytes == 13 * 9'216 + 39 * 32'768, "hybrid-q4 block layer spans byte total mismatch");
+        // Verify no layer overwrote another layer in the same page or extent.
+        for (uint32_t layer = 0; layer < 52; ++layer) {
+            const auto spans = hybrid.layerSpans(block[hybridLayout.blockPage(layer)], layer);
+            const std::byte tag = static_cast<std::byte>(0x20 + layer);
+            for (const auto span : spans)
+                require(std::ranges::all_of(span, [&](std::byte b) { return b == tag; }),
+                        "hybrid-q4 layer span was overwritten by another layer");
+        }
+        // Copy base page 0 and window page 1 to extent 1, verify exact preservation, then clear source pages.
+        hybrid.copyPages(std::array{kv::PageCopy{0, extent}, kv::PageCopy{1, extent + 1}});
+        require(std::ranges::all_of(hybrid.layerSpans(extent, 3)[SPLASH_KV_KEYS],
+                                    [](std::byte b) { return b == static_cast<std::byte>(0x20 + 3); }),
+                "hybrid-q4 copyPages did not preserve global NVFP4 layer");
+        require(std::ranges::all_of(hybrid.layerSpans(extent + 1, 0)[SPLASH_KV_KEYS],
+                                    [](std::byte b) { return b == static_cast<std::byte>(0x20 + 0); }),
+                "hybrid-q4 copyPages did not preserve window BF16 layer");
+        hybrid.clearPages(std::array<uint32_t, 2>{0, 1});
+        require(std::ranges::all_of(hybrid.spans(0).front(), [](std::byte b) { return b == std::byte{0}; }) &&
+                    std::ranges::all_of(hybrid.spans(1).front(), [](std::byte b) { return b == std::byte{0}; }),
+                "hybrid-q4 clearPages did not zero page");
+    }
     commandsDeclareTheExtentsTheirTablesReach(metallib);
     std::cout << "KV page storage tests passed\n";
 }

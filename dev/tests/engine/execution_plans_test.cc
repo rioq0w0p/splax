@@ -639,8 +639,7 @@ void precisionLineNamesWhatThePlansSelect() {
       for (const kv::FormatFacts &facts : kv::kFormatFacts) {
         if (!(model.kvFormats & kv::formatBit(facts.format))) continue;
         const kv::Format format = facts.format;
-        kv::Layout layout = model.kvLayout();
-        layout.format = format;
+        kv::Layout layout = model.kvLayout().withFormat(format);
         const ExecutionPlans plans(gpu, Int8Activations::On), off(gpu, Int8Activations::Off);
         // What the target's own attention plans select at the context's end;
         // a layout no kernel attends over in this format is no target's.

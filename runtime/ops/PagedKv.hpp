@@ -20,7 +20,7 @@ namespace splash::kv {
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving. Its
 // numeric value is never stored: caches, status and logs name it (FormatFacts).
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3, HybridQ4 = 4 };
 
 // What a format is, its row of kFormatFacts: the name its options, status
 // and caches give it; its kernels' name prefix (ops::kernelFormat); the bits
@@ -60,6 +60,10 @@ inline constexpr std::array kFormatFacts{
                 "bf16_k_token_major_v_dimension_major"},
     FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, true, "e2m1_block16", "float8_e4m3",
                 "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", ""},
+    FormatFacts{Format::HybridQ4, "hybrid-q4", "nvfp4", 4, 0, 16, false,
+                "hybrid_e2m1_block16_global_bf16_window", "float8_e4m3",
+                "hybrid_q4_nvfp4_global_bf16_window",
+                "hybrid_q4_nvfp4_global_bf16_window"},
 };
 
 // A format's facts; nullptr for a value that names none.
@@ -270,6 +274,31 @@ struct Layout final {
   // a block index.
   // A window bounds some layers but not all, and a block index lives in a
   // block's one page, so a windowed layout has none.
+  // Hybrid Q4 stores global (non-windowed) layers in NVFP4 (4-bit E2M1 +
+  // E4M3 block-16, token-major values) on base pages and sliding-window
+  // layers in BF16 (16-bit, dimension-major values) on window pages, using
+  // page-major extents so base and window pages share one uniform pool.
+  [[nodiscard]] constexpr bool hybrid() const noexcept { return format == Format::HybridQ4; }
+  [[nodiscard]] constexpr bool pageMajor() const noexcept { return hybrid(); }
+
+  [[nodiscard]] constexpr Format componentFormat(Component component) const noexcept {
+    if (!hybrid()) return format;
+    return component == Component::Window ? Format::BFloat16 : Format::Nvfp4;
+  }
+  [[nodiscard]] constexpr Format layerFormat(uint32_t layer) const noexcept {
+    return componentFormat(windowed(layer) ? Component::Window : Component::Base);
+  }
+  [[nodiscard]] constexpr Layout componentLayout(Component component) const noexcept {
+    if (!hybrid()) return *this;
+    Layout out = *this;
+    out.format = componentFormat(component);
+    out.valuesTokenMajor = component == Component::Base;
+    return out;
+  }
+  [[nodiscard]] constexpr Layout layerLayout(uint32_t layer) const noexcept {
+    return componentLayout(windowed(layer) ? Component::Window : Component::Base);
+  }
+
   [[nodiscard]] constexpr Layout withFormat(Format target) const noexcept {
     Layout out = *this;
     out.format = target;
@@ -285,6 +314,7 @@ struct Layout final {
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
+           (!hybrid() || (windowedLayers && !valuesTokenMajor && windowSlotsPerPage())) &&
            (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
            (!indexDimension || reads == Reads::SelectedBlocks);
   }
@@ -306,14 +336,22 @@ struct Layout final {
   // unit, windowUnitPages() pages that hold the windowed layers in their
   // regions' order, the last padded where they do not fill it (Inkling-2-
   // Mini: 8 slots and 5 window pages, exact; Flint: 14 slots and 3, 7 of
-  // their 42 slots unused). Every page is one size, so a page a window unit
-  // frees serves a base unit and the other way.
+  // their 42 slots unused; Muse Glimmer hybrid-q4: 13 NVFP4 base slots and
+  // 13 window pages of 3 BF16 slots each, exact). Every page is one size, so
+  // a page a window unit frees serves a base unit and the other way.
   [[nodiscard]] constexpr uint32_t pageSlots() const noexcept {
     return attentionLayers - static_cast<uint32_t>(std::popcount(windowedLayers));
   }
+  // How many windowed layers fit on one window page of bytesPerModelPage() bytes.
+  [[nodiscard]] constexpr uint32_t windowSlotsPerPage() const noexcept {
+    if (!hybrid()) return pageSlots();
+    const uint64_t winLayerBytes = bytesPerLayerPage(Component::Window);
+    return winLayerBytes ? static_cast<uint32_t>(bytesPerModelPage(PageForm::Full) / winLayerBytes) : 0;
+  }
   [[nodiscard]] constexpr uint32_t windowUnitPages() const noexcept {
     const auto windowedCount = static_cast<uint32_t>(std::popcount(windowedLayers));
-    return windowedCount && pageSlots() ? (windowedCount + pageSlots() - 1) / pageSlots() : 0;
+    const uint32_t slots = windowSlotsPerPage();
+    return windowedCount && slots ? (windowedCount + slots - 1) / slots : 0;
   }
   [[nodiscard]] constexpr uint32_t blockPages() const noexcept { return 1 + windowUnitPages(); }
   // The components of a block's K/V (Component): the base, and the window
@@ -323,12 +361,23 @@ struct Layout final {
   }
   // The page of a block that holds a layer, 0 its base unit's and j its
   // window unit's j-th, and the layer's slot there.
-  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept { return region(layer) / pageSlots(); }
-  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept { return region(layer) % pageSlots(); }
+  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept {
+    if (!windowed(layer)) return 0;
+    const uint32_t windowedIndex = region(layer) - pageSlots();
+    return 1 + windowedIndex / windowSlotsPerPage();
+  }
+  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept {
+    if (!windowed(layer)) return region(layer);
+    const uint32_t windowedIndex = region(layer) - pageSlots();
+    return windowedIndex % windowSlotsPerPage();
+  }
   // The slots page `page` of a block holds a layer in.
   [[nodiscard]] constexpr uint32_t usedSlots(uint32_t page) const noexcept {
-    const uint32_t first = page * pageSlots();
-    return first < attentionLayers ? std::min(pageSlots(), attentionLayers - first) : 0;
+    if (page == 0) return pageSlots();
+    const uint32_t slots = windowSlotsPerPage();
+    const auto windowedCount = static_cast<uint32_t>(std::popcount(windowedLayers));
+    const uint32_t first = (page - 1) * slots;
+    return first < windowedCount ? std::min(slots, windowedCount - first) : 0;
   }
   // The slot regions a page of the form holds: all of them, or none (Index).
   [[nodiscard]] constexpr uint32_t regions(PageForm form) const noexcept {
@@ -351,41 +400,48 @@ struct Layout final {
   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
     return elementsPerScale() ? elementsPerLayerPage() / elementsPerScale() : 0;
   }
-  // A (KV head, token)'s bytes of keys or values, and of their scales.
-  [[nodiscard]] constexpr uint32_t dataBytesPerTokenHead() const noexcept {
-    const FormatFacts *facts = formatFacts(format);
+  // A (KV head, token)'s bytes of keys or values, and of their scales, for a
+  // component (Base = global layers, Window = sliding-window layers).
+  [[nodiscard]] constexpr uint32_t dataBytesPerTokenHead(Component component = Component::Base) const noexcept {
+    const FormatFacts *facts = formatFacts(componentFormat(component));
     return facts ? headDimension * facts->dataBits / 8 : 0;
   }
-  [[nodiscard]] constexpr uint32_t scaleBytesPerTokenHead() const noexcept {
-    const FormatFacts *facts = formatFacts(format);
+  [[nodiscard]] constexpr uint32_t scaleBytesPerTokenHead(Component component = Component::Base) const noexcept {
+    const FormatFacts *facts = formatFacts(componentFormat(component));
     return !facts ? 0 : facts->tokenScaleBytes ? facts->tokenScaleBytes
                     : facts->scaleBlock        ? headDimension / facts->scaleBlock
                                                : 0;
   }
   // Keys and values share one data and one scale geometry per layer page.
-  [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
-    return uint64_t{kPageTokens} * kvHeads * dataBytesPerTokenHead();
+  [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage(Component component = Component::Base) const noexcept {
+    return uint64_t{kPageTokens} * kvHeads * dataBytesPerTokenHead(component);
   }
-  [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
-    return uint64_t{kPageTokens} * kvHeads * scaleBytesPerTokenHead();
+  [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage(Component component = Component::Base) const noexcept {
+    return uint64_t{kPageTokens} * kvHeads * scaleBytesPerTokenHead(component);
   }
   // The K/V bytes of one layer's page; the index bytes are apart.
-  [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
-    return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
+  [[nodiscard]] constexpr uint64_t bytesPerLayerPage(Component component = Component::Base) const noexcept {
+    return 2 * (dataBytesPerLayerPage(component) + scaleBytesPerLayerPage(component));
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
   }
   // A block's K/V in every layer, what its tier slot holds beside its index.
   [[nodiscard]] constexpr uint64_t kvBytesPerModelPage() const noexcept {
-    return uint64_t{attentionLayers} * bytesPerLayerPage();
+    return uint64_t{pageSlots()} * bytesPerLayerPage(Component::Base) +
+           uint64_t{attentionLayers - pageSlots()} * bytesPerLayerPage(Component::Window);
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerModelPage() const noexcept {
     return uint64_t{attentionLayers} * indexBytesPerLayerPage();
   }
-  // What a page of the form holds (PageForm).
+  // What a page of the form holds (PageForm). For HybridQ4, a page holds all
+  // global (NVFP4) layers or floor(pageBytes / windowLayerBytes) BF16 window
+  // layers, sized to at least one window layer so even shallow test models fit.
   [[nodiscard]] constexpr uint64_t bytesPerModelPage(PageForm form = PageForm::Full) const noexcept {
-    return uint64_t{regions(form)} * bytesPerLayerPage() + indexBytesPerModelPage();
+    uint64_t kvBytes = uint64_t{regions(form)} * bytesPerLayerPage(Component::Base);
+    if (hybrid() && form == PageForm::Full && windowedLayers)
+      kvBytes = std::max(kvBytes, bytesPerLayerPage(Component::Window));
+    return kvBytes + indexBytesPerModelPage();
   }
   // What a cached block holds in memory: its blockPages() pages.
   [[nodiscard]] constexpr uint64_t bytesPerBlock() const noexcept { return blockPages() * bytesPerModelPage(); }
@@ -403,9 +459,12 @@ struct Layout final {
   // region starts 64 KiB-aligned. The INT8 scales are the tightest
   // constraint: 4 heads require 128 pages and 2 heads require 256. BF16
   // needs only 1 or 2 pages, or 32 with a 128-wide index; NVFP4's scales of 2
-  // heads of 256, 64. This is allocation geometry only; prefix matching
-  // remains Page32 in every format.
+  // heads of 256, 64. For page-major (HybridQ4) extents, whole extents align
+  // to 64 KiB (64 pages for Muse Glimmer 1.5's 117 KiB pages). This is
+  // allocation geometry only; prefix matching remains Page32 in every format.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
+    if (pageMajor())
+      return static_cast<uint32_t>(detail::pagesForAlignedRegion(bytesPerModelPage()));
     uint64_t pages = scaleBytesPerLayerPage()
                          ? detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),
                                        detail::pagesForAlignedRegion(scaleBytesPerLayerPage()))

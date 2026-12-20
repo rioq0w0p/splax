@@ -65,8 +65,9 @@ SlotFormat::SlotFormat(const Layout &layout) : layout_(layout) {
 
 uint64_t SlotFormat::payloadBytes(Component component) const {
   if (component == Component::Window)
-    return uint64_t{layout_.attentionLayers - layout_.pageSlots()} * layout_.bytesPerLayerPage();
-  if (!version()) return layout_.bytesPerModelPage();
+    return uint64_t{layout_.attentionLayers - layout_.pageSlots()} * layout_.bytesPerLayerPage(Component::Window);
+  if (!version())
+    return uint64_t{layout_.pageSlots()} * layout_.bytesPerLayerPage(Component::Base) + layout_.indexBytesPerModelPage();
   return recordsOffset_ + (uint64_t{layout_.attentionLayers} * kBlocksPerPage - 1) * recordPitch_ + recordBytes_;
 }
 

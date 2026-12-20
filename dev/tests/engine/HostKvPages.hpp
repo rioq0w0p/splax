@@ -29,7 +29,17 @@ public:
   void setForm(uint32_t page, kv::PageForm form) { forms_.at(page) = form; }
 
   [[nodiscard]] kv::SlotFormat::LayerSpans layerSpans(uint32_t page, uint32_t layer) const {
-    return slotSpans(page, layout_.slot(layer));
+    if (!layout_.hybrid()) return slotSpans(page, layout_.slot(layer));
+    const kv::Component c = layout_.windowed(layer) ? kv::Component::Window : kv::Component::Base;
+    const uint64_t layerBytes = layout_.bytesPerLayerPage(c);
+    std::byte *at = bytes_.data() + page * layout_.bytesPerModelPage() + layout_.slot(layer) * layerBytes;
+    kv::SlotFormat::LayerSpans result;
+    for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+      const uint64_t bytes = tensor % 2 ? layout_.scaleBytesPerLayerPage(c) : layout_.dataBytesPerLayerPage(c);
+      result[tensor] = {at, bytes};
+      at += bytes;
+    }
+    return result;
   }
   [[nodiscard]] kv::SlotFormat::LayerSpans slotSpans(uint32_t page, uint32_t slot) const {
     std::byte *at = bytes_.data() + page * layout_.bytesPerModelPage() + slot * layout_.bytesPerLayerPage();

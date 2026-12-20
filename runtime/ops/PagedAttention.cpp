@@ -105,12 +105,18 @@ constexpr std::array kCompiledAttention{
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
-                      kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4), true, SPLASH_RMS_EPSILON_E5},
+                      kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4) | kv::formatBit(kv::Format::HybridQ4),
+                      true, SPLASH_RMS_EPSILON_E5},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
 // dimension and value order, in a format it is compiled for.
 bool storesLayout(const CompiledAttention &compiled, kv::Layout layout) {
+  if (layout.hybrid()) {
+    return (compiled.formats & kv::formatBit(kv::Format::HybridQ4)) &&
+           storesLayout(compiled, layout.componentLayout(kv::Component::Base)) &&
+           storesLayout(compiled, layout.componentLayout(kv::Component::Window));
+  }
   const bool expectedTokenMajor =
       kv::valuesTokenMajorFor(compiled.reads) ||
       (kv::formatFacts(layout.format) && kv::formatFacts(layout.format)->tokenMajorValuesOnly);
@@ -346,6 +352,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                    kv::Layout layout, const AttentionCalibration &calibration,
                                    Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
                                    AttentionVariant variant) {
+  if (layout.hybrid())
+    layout = layout.componentLayout(variant.windowTokens ? kv::Component::Window : kv::Component::Base);
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   static_cast<void>(commandRows(sequences, layout));
   if (step == StepKind::Decode)
@@ -600,6 +608,8 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
                                    metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                    uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
+  if (layout.hybrid())
+    layout = layout.componentLayout(variant.windowTokens ? kv::Component::Window : kv::Component::Base);
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   const CommandRows command = commandRows(sequences, layout);
   requirePageTables(pageTables, sequences);
@@ -636,6 +646,7 @@ bool PagedAttention::addQuestSelect(metal::CommandGraph &graph, const QuestBuffe
                                     kv::Layout layout, uint32_t budget, bool isPrefill) {
   if (!quest || budget < SPLASH_QUEST_MIN_BUDGET || sequences.empty())
     return false;
+  if (layout.hybrid()) layout = layout.componentLayout(kv::Component::Base);
   const CommandRows command = commandRows(sequences, layout);
   const std::string fmt = kernelFormat(layout);
 

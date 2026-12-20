@@ -36,13 +36,29 @@ PageStorage::PageStorage(metal::MetalBackend &backend,
             "KV page pool is not a whole number of extents");
     }
     // splash_kv_offset places an extent's slot regions one after another;
-    // a layer's is its slot on the page of its block that holds it.
-    const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
-    const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
+    // a layer's is its slot on the page of its block that holds it. Page-major
+    // (HybridQ4) extents give each page a contiguous bytesPerModelPage() slice
+    // so base (NVFP4) and window (BF16) pages share one pool without colliding.
     regionLayers_.resize(layout_.attentionLayers);
-    for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
-        layers_.push_back(splash_kv_layer(extentPages_, data, scale, layout_.slot(layer)));
-        regionLayers_[layout_.region(layer)] = layer;
+    if (layout_.pageMajor()) {
+        const uint64_t pageBytes = layout_.bytesPerModelPage();
+        if (pageBytes >= SPLASH_KV_LAYER_PAGE_MAJOR)
+            throw std::invalid_argument("KV page-major page size exceeds kernel ABI");
+        for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
+            const Component component = layout_.windowed(layer) ? Component::Window : Component::Base;
+            const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage(component));
+            const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage(component));
+            layers_.push_back(splash_kv_layer_page_major(
+                static_cast<uint32_t>(pageBytes), data, scale, layout_.slot(layer)));
+            regionLayers_[layout_.region(layer)] = layer;
+        }
+    } else {
+        const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
+        const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
+        for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
+            layers_.push_back(splash_kv_layer(extentPages_, data, scale, layout_.slot(layer)));
+            regionLayers_[layout_.region(layer)] = layer;
+        }
     }
     extents_.resize(pageCount_ / extentPages_);
 }
@@ -230,6 +246,19 @@ std::vector<std::span<std::byte>> PageStorage::spans(uint32_t page) const {
 }
 
 std::vector<std::span<std::byte>> PageStorage::spans(uint32_t page, uint32_t regions) const {
+    if (layout_.pageMajor()) {
+        const Extent &extent = allocatedExtent(page);
+        std::vector<std::span<std::byte>> result;
+        if (regions && extent.form != PageForm::Index) {
+            auto *contents = static_cast<std::byte *>(extent.buffer.contents());
+            const uint64_t pageBytes = layout_.bytesPerModelPage();
+            const uint32_t index = page % extentPages_;
+            result.emplace_back(contents + uint64_t{index} * pageBytes, pageBytes);
+        }
+        const std::vector<std::span<std::byte>> index = indexSpans(page);
+        result.insert(result.end(), index.begin(), index.end());
+        return result;
+    }
     std::vector<std::span<std::byte>> result;
     result.reserve(size_t{regions} * (layout_.scaleBytesPerLayerPage() ? 4 : 2) +
                    (layout_.indexDimension ? layout_.attentionLayers : 0));
@@ -265,6 +294,24 @@ std::vector<std::span<std::byte>> PageStorage::blockSpans(std::span<const uint32
 std::array<std::span<std::byte>, 4> PageStorage::layerSpans(uint32_t page, uint32_t layer) const {
     if (layer >= layout_.attentionLayers)
         throw std::out_of_range("KV layer is outside the layout");
+    if (layout_.pageMajor()) {
+        const Extent &extent = allocatedExtent(page);
+        if (extent.form == PageForm::Index)
+            throw std::logic_error("KV page " + std::to_string(page) + " holds only its index");
+        auto *contents = static_cast<std::byte *>(extent.buffer.contents());
+        const Component component = layout_.windowed(layer) ? Component::Window : Component::Base;
+        const auto pageBytes = static_cast<uint32_t>(layout_.bytesPerModelPage());
+        const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage(component));
+        const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage(component));
+        const uint32_t index = page % extentPages_;
+        const uint32_t slot = layout_.slot(layer);
+        std::array<std::span<std::byte>, 4> result;
+        for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+            result[tensor] = {contents + splash_kv_page_major_offset(pageBytes, data, scale, slot, tensor, index),
+                              splash_kv_page_bytes(data, scale, tensor)};
+        }
+        return result;
+    }
     return slotSpans(page, layout_.slot(layer));
 }
 
@@ -278,8 +325,12 @@ std::array<std::span<std::byte>, 4> PageStorage::slotSpans(uint32_t page, uint32
     const uint32_t index = page % extentPages_;
     std::array<std::span<std::byte>, 4> result;
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-        result[tensor] = {contents + splash_kv_offset(extentPages_, data, scale, slot, tensor, index),
-                          splash_kv_page_bytes(data, scale, tensor)};
+        const uint64_t offset = layout_.pageMajor()
+                                    ? splash_kv_page_major_offset(
+                                          static_cast<uint32_t>(layout_.bytesPerModelPage()), data, scale, slot,
+                                          tensor, index)
+                                    : splash_kv_offset(extentPages_, data, scale, slot, tensor, index);
+        result[tensor] = {contents + offset, splash_kv_page_bytes(data, scale, tensor)};
     }
     return result;
 }

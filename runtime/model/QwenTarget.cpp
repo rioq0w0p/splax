@@ -234,13 +234,14 @@ void QwenTarget::planAttention(PrefillStep &step) const {
                                           step.buffers.attentionStatistics.sizeBytes()};
   const ops::StepKind kind = step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill;
   step.attention.emplace(operators_.attention(
-      step.attentionSequences(), geometry_.attentionQueryHeads, geometry_.kvLayout, workspace, kind,
+      step.attentionSequences(), geometry_.attentionQueryHeads,
+      geometry_.kvLayout.componentLayout(kv::Component::Base), workspace, kind,
       {.selectedBlocks = geometry_.indexerTopBlocks,
        .questPages = questBuffers_ ? geometry_.sparseGlobalPages : 0u}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
-    step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                                        geometry_.kvLayout, workspace, kind,
-                                                        {.windowTokens = window}));
+    step.windowedAttention.emplace(operators_.attention(
+        step.attentionSequences(), geometry_.attentionQueryHeads,
+        geometry_.kvLayout.componentLayout(kv::Component::Window), workspace, kind, {.windowTokens = window}));
   for (const auto *plan : {&step.attention, &step.windowedAttention})
     if (*plan && (*plan)->stepSplits())
       ops::PagedAttention::addStepSplits(step.graph, **plan, step.attentionRows(plan == &step.windowedAttention));
@@ -390,7 +391,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
-                                     geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+                                     geometry_.attentionQueryHeads, geometry_.kvLayout.layerLayout(layer), variant);
   std::vector<ops::AttentionHistory> histories(sequences.size());
   ops::LaneTable historyTables = pageTables;
   if (step.decode) {

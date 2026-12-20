@@ -88,8 +88,27 @@ inline uint64_t splash_kv_offset(uint32_t extent_pages, uint32_t data_bytes,
          uint64_t(index) * splash_kv_page_bytes(data_bytes, scale_bytes, tensor);
 }
 
+// High bit of SplashKvLayer::extent_pages marks page-major extents (hybrid
+// KV formats where base and window pages share one pool with distinct per-layer
+// formats). When set, the low 31 bits hold the page stride in bytes, and
+// `offset` holds the layer slot's byte offset within each page.
+#define SPLASH_KV_LAYER_PAGE_MAJOR 0x80000000u
+
+// Where one tensor of one page of one layer sits in a page-major extent, in
+// bytes: each page owns a contiguous `page_bytes` slice, and within that slice
+// slot `slot` holds keys, key scales, values and value scales back to back.
+inline uint64_t splash_kv_page_major_offset(uint32_t page_bytes, uint32_t data_bytes,
+                                            uint32_t scale_bytes, uint32_t slot,
+                                            uint32_t tensor, uint32_t index) {
+  const uint64_t layer_bytes = 2 * (uint64_t(data_bytes) + scale_bytes);
+  const uint64_t before =
+      (tensor + 1) / 2 * uint64_t(data_bytes) + tensor / 2 * uint64_t(scale_bytes);
+  return uint64_t(index) * page_bytes + uint64_t(slot) * layer_bytes + before;
+}
+
 // Where one attention layer sits in every extent of a pool: its region
-// begins `offset` bytes into each extent.
+// begins `offset` bytes into each extent (or into each page when
+// SPLASH_KV_LAYER_PAGE_MAJOR is set in `extent_pages`).
 struct SplashKvLayer {
   uint32_t extent_pages;
   uint32_t offset;
@@ -97,11 +116,23 @@ struct SplashKvLayer {
 
 static_assert(sizeof(SplashKvLayer) == 8, "KV layer placement is 8 bytes on both sides");
 
-// The placement of `layer` in a pool of extents of extent_pages pages.
+// The placement of `layer` in a pool of extents of extent_pages pages (or a
+// page-major pool when SPLASH_KV_LAYER_PAGE_MAJOR is set in extent_pages).
 inline SplashKvLayer splash_kv_layer(uint32_t extent_pages, uint32_t data_bytes,
                                      uint32_t scale_bytes, uint32_t layer) {
+  if (extent_pages & SPLASH_KV_LAYER_PAGE_MAJOR) {
+    return {extent_pages, uint32_t(uint64_t(layer) * 2 * (uint64_t(data_bytes) + scale_bytes))};
+  }
   return {extent_pages, uint32_t(splash_kv_offset(extent_pages, data_bytes, scale_bytes,
                                                   layer, SPLASH_KV_KEYS, 0))};
+}
+
+// The placement of slot `slot` in a page-major pool whose pages are
+// `page_bytes` bytes each.
+inline SplashKvLayer splash_kv_layer_page_major(uint32_t page_bytes, uint32_t data_bytes,
+                                                uint32_t scale_bytes, uint32_t slot) {
+  return {SPLASH_KV_LAYER_PAGE_MAJOR | page_bytes,
+          uint32_t(uint64_t(slot) * 2 * (uint64_t(data_bytes) + scale_bytes))};
 }
 
 // The entry of the page at `index` of the extent whose GPU address is
