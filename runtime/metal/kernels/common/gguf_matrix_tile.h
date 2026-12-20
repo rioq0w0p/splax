@@ -85,9 +85,13 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
       const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
-      const typename F::Meta m = F::loadMeta(gm + 8 * j * F::MetaBytes);
       QuantCoef k;
-      if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
+      if constexpr (F::Id == GGUF_FMT_NVFP4 || F::Id == GGUF_FMT_NVFP464) {
+        k = F::loadGroupCoef(gm + 8 * j * F::MetaBytes, ushort(g % F::MetaGroups));
+      } else {
+        const typename F::Meta m = F::loadMeta(gm + 8 * j * F::MetaBytes);
+        if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
+      }
       half4 lo, hi;
       dequant_chunk<F>(q, k, tl, lo, hi);
 #pragma unroll

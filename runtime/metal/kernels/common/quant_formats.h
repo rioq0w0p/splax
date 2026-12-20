@@ -487,6 +487,11 @@ struct FmtNVFP4 {
     const uint pair = quant_scale_pair(mt.sc, j);   // the E4M3 scales of both 16-groups
     return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (128.0f * mt.g)};
   }
+  static QuantCoef loadGroupCoef(device uchar *m, ushort j) {
+    const uint pair = *((device ushort *)(m + 2 * j));
+    const float g128 = 128.0f * *((device float *)(m + 16));
+    return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * g128};
+  }
 };
 // NVFP4_64: NVFP4's codes and value in 64-element blocks (a row that is not whole 256-element ones); meta the 4
 // E4M3 scales of the unit's 16-groups (bytes 2j, 2j + 1 of group j), then g.
@@ -502,6 +507,11 @@ struct FmtNVFP464 {
   static QuantCoef coef(Meta mt, ushort j) {
     const uint pair = mt.sc >> (16u * (j & 1));   // the E4M3 scales of both 16-groups
     return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (128.0f * mt.g)};
+  }
+  static QuantCoef loadGroupCoef(device uchar *m, ushort j) {
+    const uint pair = *((device ushort *)(m + 2 * (j & 1)));
+    const float g128 = 128.0f * *((device float *)(m + 4));
+    return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * g128};
   }
 };
 // FP8 and its form of 128-element blocks (format F): plane0 E4M3 values (bytes 8c..8c+7 = chunk c, as Q8_0's); meta
