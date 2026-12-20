@@ -15,8 +15,11 @@
 #include "ops/PagedAttention.hpp"
 
 #include <algorithm>
+#include "metal/abi/MuseQsa.h"
+
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -128,6 +131,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Opt-in training-free Quest QK block-sparse page budget for Global NoPE
   // layers (--sparse-global-pages; 0 = exact dense).
   uint32_t sparseGlobalPages = 0;
+  // Opt-in Muse Glimmer 1.5 QSA indexer weights (--qsa-indexer) and dynamic
+  // threshold bypass (--qsa-min-context; default 16384 = dense below 16K).
+  std::filesystem::path qsaIndexerPath;
+  uint32_t qsaMinContext = MUSE_QSA_DEFAULT_MIN_CONTEXT;
   // Whether a lane's history may pass the QSA selection's sharding threshold
   // in the context the runtime serves, where a decode step's scratch holds
   // the sharded passes': its start's plan decides it from that context
@@ -293,6 +300,7 @@ struct QwenTargetImageRows final {
 // (ops::LayoutRows), and only a prompt's helpers read them.
 struct QwenTargetPrefillSequence final {
   uint32_t lane = 0;
+  uint32_t stateLane = 0;
   uint32_t rowBegin = 0;
   uint32_t rows = 0;
   std::span<const uint32_t> tokens;
@@ -433,6 +441,11 @@ struct QwenTargetCommitBuffers final {
   std::vector<metal::MetalBuffer> auxiliaryOut;
   std::vector<metal::MetalBuffer> indexTables;
   uint32_t indexLayerBytes = 0;
+  // Per-lane base KV page tables, state lane indices, and committed token
+  // positions for external QSA indexer tree commits (MuseGlimmerTarget).
+  std::vector<metal::MetalBuffer> basePageTables;
+  std::vector<uint32_t> laneIds;
+  std::vector<uint32_t> committedPositions;
 };
 
 // The state after the first rows of the path a lane accepted of its verify,
@@ -683,6 +696,7 @@ protected:
     // with a sliding window (kv::Layout::windowTokens) their windowed plan,
     // which the sliding layers run instead (planAttention).
     std::optional<ops::AttentionPlan> attention{};
+    std::optional<ops::AttentionPlan> qsaAttention{};
     std::optional<ops::AttentionPlan> windowedAttention{};
     // The step's rows as a layer's attention reads them, whole or windowed.
     [[nodiscard]] ops::AttentionRows attentionRows(bool windowed) const {

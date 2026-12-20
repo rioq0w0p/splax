@@ -374,6 +374,7 @@ ENGINE_CPP_SOURCES := \
 ENGINE_MM_SOURCES := \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
+	runtime/model/MuseQsaIndexer.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
 	runtime/engine/ThermalState.mm \

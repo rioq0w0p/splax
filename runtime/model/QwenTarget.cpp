@@ -238,6 +238,12 @@ void QwenTarget::planAttention(PrefillStep &step) const {
       geometry_.kvLayout.componentLayout(kv::Component::Base), workspace, kind,
       {.selectedBlocks = geometry_.indexerTopBlocks,
        .questPages = questBuffers_ ? geometry_.sparseGlobalPages : 0u}));
+  if (!geometry_.qsaIndexerPath.empty()) {
+    step.qsaAttention.emplace(operators_.attention(
+        step.attentionSequences(), geometry_.attentionQueryHeads,
+        geometry_.kvLayout.componentLayout(kv::Component::Base), workspace, kind,
+        {.selectedBlocks = MUSE_QSA_TOP_BLOCKS}));
+  }
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(
         step.attentionSequences(), geometry_.attentionQueryHeads,
@@ -423,7 +429,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   // part of the chunk that holds it attends alone (lastTiles), and its gated
   // row is written row `index`.
   const bool lastRows = !step.readRows.empty();
-  const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
+  const bool useExternalQsa = !variant.windowTokens && !blocks.empty() && step.qsaAttention.has_value();
+  const ops::AttentionPlan &plan =
+      variant.windowTokens ? *step.windowedAttention : (useExternalQsa ? *step.qsaAttention : *step.attention);
   bool questActive = false;
   if (!variant.windowTokens && !variant.rotated && questBuffers_ &&
       geometry_.sparseGlobalPages >= SPLASH_QUEST_MIN_BUDGET) {

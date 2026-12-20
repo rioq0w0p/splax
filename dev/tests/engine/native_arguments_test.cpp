@@ -334,6 +334,22 @@ void testRefusals() {
           "--kv-format requires int8, bf16, nvfp4 or hybrid-q4");
   // An option's missing value fails its check.
   refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or hybrid-q4");
+  {
+    const NativeArguments qsa = parse(model, {"auto", "auto", "--qsa-indexer", "/tmp/indexer.safetensors",
+                                              "--qsa-min-context", "32768"});
+    require(qsa.qsaIndexerPath == std::filesystem::path("/tmp/indexer.safetensors") &&
+                qsa.qsaMinContext == 32768,
+            "--qsa-indexer / --qsa-min-context were not read");
+    require(parse(model, {"auto", "auto", "--qsa-min-context", "0"}).qsaMinContext == 0,
+            "--qsa-min-context 0 was not read");
+    require(parse(model, {"auto", "auto"}).qsaMinContext == 16384,
+            "default --qsa-min-context was not 16384");
+  }
+  refuses({"auto", "auto", "--qsa-indexer", ""}, "--qsa-indexer requires a safetensors file path");
+  refuses({"auto", "auto", "--qsa-min-context", "-1"}, "--qsa-min-context requires 0 or an integer up to");
+  refuses({"auto", "auto", "--qsa-min-context", "16K"}, "--qsa-min-context requires 0 or an integer up to");
+  refuses({"auto", "auto", "--qsa-indexer", "/tmp/indexer.safetensors", "--sparse-global-pages", "256"},
+          "--qsa-indexer and --sparse-global-pages cannot be enabled together");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");

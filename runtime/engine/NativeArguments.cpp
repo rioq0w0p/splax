@@ -247,6 +247,17 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                  result.sparseGlobalPages < 128 || result.sparseGlobalPages > 4096) {
         throw UsageError("--sparse-global-pages requires 0 or an integer in [128, 4096]");
       }
+    } else if (option == "--qsa-indexer") {
+      if (value.empty()) throw UsageError("--qsa-indexer requires a safetensors file path");
+      result.qsaIndexerPath = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--qsa-min-context") {
+      if (value == "0") {
+        result.qsaMinContext = 0;
+      } else if (!parsePositive(value, result.qsaMinContext) ||
+                 result.qsaMinContext > kv::kMaximumLogicalTokens) {
+        throw UsageError("--qsa-min-context requires 0 or an integer up to " +
+                         std::to_string(kv::kMaximumLogicalTokens));
+      }
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -260,6 +271,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (!result.qsaIndexerPath.empty() && result.sparseGlobalPages)
+    throw UsageError("--qsa-indexer and --sparse-global-pages cannot be enabled together");
   result.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
   result.maxContext = parseMaxContext(argv[3]);

@@ -131,8 +131,8 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 // through them (ops::AttentionBlocks::rowMasks, a word per row of the command
 // at the tree rows' places), and reaches the command's page tables after its
 // parameters; the reduce binds the layout after its output.
-#define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,        \
-                          Locations, LocationPages)                            \
+#define SPARSE_SPLIT_BODY_ORDER(Heads, Group, HeadDim, CacheElement, Located,  \
+                                ValuesTokenMajor, Locations, LocationPages)    \
     constexpr uint Parts = SPLASH_SPARSE_PARTS;                                \
     constexpr uint Rows = SPLASH_ATTENTION_LIST_ROWS;                          \
     threadgroup SplashSparseScratch<CacheElement, Group, Rows, HeadDim>        \
@@ -155,7 +155,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
         sequence.block_list + tile_index * Parts + first_row / Rows,           \
         first_position, part_rows, Locations);                                 \
     splash_sparse_attention_tile<Heads, Group, Rows, HeadDim, CacheElement,    \
-                                 Located>(                                     \
+                                 Located, ValuesTokenMajor>(                   \
         queries + tile.offset + ulong(first_row) * Group * HeadDim,            \
         splash_attention_page_table(page_tables, params, s),                   \
         params.kv, kv_head, first_position, first_row, part_rows,              \
@@ -169,7 +169,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
             : nullptr,                                                         \
         thread_index);
 
-#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement)                \
+#define SPARSE_SPLIT_ORDER(Name, Heads, Group, HeadDim, CacheElement, VTM)     \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
@@ -183,9 +183,11 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       constant ulong *page_tables [[buffer(9)]],                               \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, false,              \
-                      nullptr, nullptr)                                        \
+    SPARSE_SPLIT_BODY_ORDER(Heads, Group, HeadDim, CacheElement, false, VTM,   \
+                            nullptr, nullptr)                                  \
   }
+#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement)                \
+  SPARSE_SPLIT_ORDER(Name, Heads, Group, HeadDim, CacheElement, true)
 
 // The located split binds the lists' locations and their pages after the
 // row masks.
@@ -205,8 +207,8 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       constant ulong *page_tables [[buffer(11)]],                              \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true,               \
-                      locations, location_pages)                               \
+    SPARSE_SPLIT_BODY_ORDER(Heads, Group, HeadDim, CacheElement, true, true,   \
+                            locations, location_pages)                         \
   }
 // Each geometry's split, and its split that reads located blocks.
 #define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                            \
@@ -220,10 +222,17 @@ SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat)
 // NVFP4, the KV format Qwen4-35B-A3B was trained with (kv_nvfp4.h), its
 // alone.
 SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
+// Muse Glimmer 1.5 QSA block-sparse global attention (_kv2_g16_d128):
+// NVFP4 (also used by hybrid-q4 global layers) stores values token-major;
+// INT8 and BF16 store values dimension-major.
+SPARSE_SPLIT_ORDER(attention_nvfp4_sparse_kv2_g16_d128, 2, 16, 128, SplashKvNvfp4, true)
+SPARSE_SPLIT_ORDER(attention_q8_sparse_kv2_g16_d128, 2, 16, 128, int8_t, false)
+SPARSE_SPLIT_ORDER(attention_bf16_sparse_kv2_g16_d128, 2, 16, 128, bfloat, false)
 #undef SPARSE_SPLITS
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
-#undef SPARSE_SPLIT_BODY
+#undef SPARSE_SPLIT_ORDER
+#undef SPARSE_SPLIT_BODY_ORDER
 
 // Combines the splits that took entries of the row's part's list, and writes
 // the row as the out-projection's input (splash_attention_output_row, gated
@@ -232,7 +241,7 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 // out-projection's input rows, its table and the table's sums (other buffers
 // of the dispatch without a table), the command's layout, the lists' counts,
 // then the parameters.
-#define SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table)                 \
+#define SPARSE_REDUCE_KERNEL_GATE(Name, Heads, Group, HeadDim, Table, GatesAfter) \
   kernel void Name(                                                            \
       device const float *partials [[buffer(0)]],                              \
       device const float *statistics [[buffer(1)]],                            \
@@ -272,15 +281,21 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
     const SplashAttentionOutput place = splash_attention_output(               \
         params, s, rows,                                                       \
         tile.first_position - sequence.committed_tokens + fused_row / Group);  \
-    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table>(   \
+    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table,    \
+                                GatesAfter>(                                   \
         value, packed_qkv, hidden, table, sums, place.packed, place.output,    \
         group.x * Group + fused_row % Group, thread_index, place.writes,       \
         pairs);                                                                \
   }
 #define SPARSE_REDUCE(Name, Heads, Group, HeadDim)                             \
-  SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false)                     \
-  SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true)
+  SPARSE_REDUCE_KERNEL_GATE(Name, Heads, Group, HeadDim, false, false)         \
+  SPARSE_REDUCE_KERNEL_GATE(Name##_table16, Heads, Group, HeadDim, true, false)
+#define SPARSE_REDUCE_GATES_AFTER(Name, Heads, Group, HeadDim)                 \
+  SPARSE_REDUCE_KERNEL_GATE(Name, Heads, Group, HeadDim, false, true)          \
+  SPARSE_REDUCE_KERNEL_GATE(Name##_table16, Heads, Group, HeadDim, true, true)
 SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256)
 SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
+SPARSE_REDUCE_GATES_AFTER(attention_sparse_reduce_kv2_g16_d128, 2, 16, 128)
+#undef SPARSE_REDUCE_GATES_AFTER
 #undef SPARSE_REDUCE
-#undef SPARSE_REDUCE_KERNEL
+#undef SPARSE_REDUCE_KERNEL_GATE

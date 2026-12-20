@@ -831,7 +831,8 @@ struct Runtime::Impl {
         model(value.model),
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
                                        StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes,
-                                       value.shardedSelection, value.sparseGlobalPages)),
+                                       value.shardedSelection, value.sparseGlobalPages, value.qsaIndexerPath,
+                                       value.qsaMinContext)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -2545,6 +2546,7 @@ struct Runtime::Impl {
         from[sequence.lane] = &out;
         QwenTargetPrefillSequence &destination = sequences[c].emplace_back();
         destination.lane = sequence.lane;
+        destination.stateLane = sequence.entry->stateLane;
         destination.rowBegin = sequence.rowBegin;
         destination.rows = part.tokenCount;
         destination.tokens = part.inputTokens;
@@ -3180,6 +3182,7 @@ struct Runtime::Impl {
       nextTapes[lane] = states.next(entry.stateLane).tape;
       paths[lane] = states.metadata(entry.stateLane).pendingPath;
       sequences[lane] = {.lane = lane,
+                         .stateLane = entry.stateLane,
                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
                          .pageTables = tables.pages,
                          .indexTable = tables.index,
@@ -3305,8 +3308,9 @@ struct Runtime::Impl {
   // The target's commit after acceptance (QwenTarget::addStateCommit): each
   // lane's auxiliary state after its retained rows. The GDN state folds the
   // retained rows into the lane's next step instead.
-  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes, const ops::StepRows &step) {
-    if (lanes.empty() || lanes.size() > kLaneCount)
+  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes,
+                               std::span<const ModelBatchItem> items, const ops::StepRows &step) {
+    if (lanes.empty() || lanes.size() > kLaneCount || items.size() != lanes.size())
       throw std::invalid_argument("invalid target state commit batch");
     const uint32_t width = static_cast<uint32_t>(lanes.size());
     QwenTargetCommitBuffers buffers;
@@ -3318,6 +3322,9 @@ struct Runtime::Impl {
       buffers.auxiliaryIn.push_back(states.current(entry.stateLane).auxiliary);
       buffers.auxiliaryOut.push_back(states.next(entry.stateLane).auxiliary);
       buffers.indexTables.push_back(laneTables(entry.stateLane).index);
+      buffers.basePageTables.push_back(laneTables(entry.stateLane).pages.front());
+      buffers.laneIds.push_back(entry.stateLane);
+      buffers.committedPositions.push_back(static_cast<uint32_t>(items[lane].logicalPosition));
     }
     targetModel->addStateCommit(graph, std::move(buffers), step);
   }
@@ -3389,7 +3396,7 @@ struct Runtime::Impl {
     encodeTargetVerifyBatchPolicy(graph, entries, step);
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
-    encodeTargetStateCommit(graph, entries, step);
+    encodeTargetStateCommit(graph, entries, items, step);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     // A plain step leaves the draft's context and the captures alone.
     if (plainRows)
@@ -5438,10 +5445,12 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection, uint32_t sparseGlobalPages) {
+                                     bool shardedSelection, uint32_t sparseGlobalPages,
+                                     std::filesystem::path qsaIndexerPath, uint32_t qsaMinContext) {
   requireCompatibleModel(model);
   const auto geometry = [&](bool sharded) {
-    return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded, sparseGlobalPages);
+    return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded, sparseGlobalPages,
+                                 qsaIndexerPath, qsaMinContext);
   };
   return memoryPlanOf(model.descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }
@@ -5449,10 +5458,11 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection, uint32_t sparseGlobalPages) {
+                                     bool shardedSelection, uint32_t sparseGlobalPages,
+                                     std::filesystem::path qsaIndexerPath, uint32_t qsaMinContext) {
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded,
-                                 sparseGlobalPages);
+                                 sparseGlobalPages, qsaIndexerPath, qsaMinContext);
   };
   return memoryPlanOf(descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }

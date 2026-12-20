@@ -25,6 +25,7 @@
 // gathered into buffers.hidden[1] (QwenTarget::addReadResidual).
 
 #include "model/MuseGlimmer.hpp"
+#include "model/MuseQsaIndexer.hpp"
 #include "model/QwenTarget.hpp"
 
 #include <cstdint>
@@ -48,6 +49,8 @@ public:
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+  void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
+                      const ops::StepRows &step) const override;
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
   void writeScratchConstants() override;
@@ -81,6 +84,8 @@ private:
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
   const MuseGlimmerWeights &weights_;
+  MuseQsaWeights qsaWeights_;
+  MuseQsaRuntimeBuffers qsaBuffers_;
 };
 
 } // namespace splash::model

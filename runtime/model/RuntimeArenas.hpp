@@ -88,20 +88,26 @@ struct RuntimeGeometry final {
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0) {
+                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0,
+                                            std::filesystem::path qsaIndexerPath = {},
+                                            uint32_t qsaMinContext = MUSE_QSA_DEFAULT_MIN_CONTEXT) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
                            model.target),
-                kvFormat, stateFormat, parts, lanes, shardedSelection, sparseGlobalPages);
+                kvFormat, stateFormat, parts, lanes, shardedSelection, sparseGlobalPages,
+                std::move(qsaIndexerPath), qsaMinContext);
   }
   // The same with a cached state's form as `states`, a runtime's state
   // storage's, holds it (GdnStateLayout::cachedCodes).
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             const GdnStateLayout &states, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0) {
-    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection, sparseGlobalPages);
+                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0,
+                                            std::filesystem::path qsaIndexerPath = {},
+                                            uint32_t qsaMinContext = MUSE_QSA_DEFAULT_MIN_CONTEXT) {
+    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection, sparseGlobalPages,
+                                  std::move(qsaIndexerPath), qsaMinContext);
     result.target.stateLayout.cachedCodes = states.cachedCodes;
     return result;
   }
@@ -115,7 +121,9 @@ struct RuntimeGeometry final {
                                             QwenTargetGeometry target, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0) {
+                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0,
+                                            std::filesystem::path qsaIndexerPath = {},
+                                            uint32_t qsaMinContext = MUSE_QSA_DEFAULT_MIN_CONTEXT) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
     if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
@@ -124,6 +132,8 @@ struct RuntimeGeometry final {
     target.lanes = lanes;
     target.shardedSelection = shardedSelection;
     target.sparseGlobalPages = sparseGlobalPages;
+    target.qsaIndexerPath = std::move(qsaIndexerPath);
+    target.qsaMinContext = qsaMinContext;
     result.draft = draft;
     result.target = std::move(target);
     result.target.kvLayout = descriptor.targetKvLayout;

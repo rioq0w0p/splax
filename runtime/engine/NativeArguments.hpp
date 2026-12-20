@@ -116,6 +116,12 @@ struct NativeArguments final {
   // --sparse-global-pages PAGES: opt-in training-free Quest QK block-sparse
   // page budget for Muse Glimmer 1.5's Global NoPE layers (0 = dense, else [128, 4096]).
   uint32_t sparseGlobalPages = 0;
+  // --qsa-indexer PATH: opt-in Muse Glimmer 1.5 QSA indexer safetensors shard
+  // (e.g. model-qsa-indexer.safetensors).
+  std::filesystem::path qsaIndexerPath;
+  // --qsa-min-context TOKENS: dynamic context threshold below which QSA global
+  // layers bypass sparse attention and run dense (default 16384; 0 = always past budget).
+  uint32_t qsaMinContext = 16384;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

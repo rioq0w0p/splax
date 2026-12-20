@@ -242,6 +242,27 @@ def parse_sparse_global_pages(value):
     return pages
 
 
+def parse_qsa_indexer(value):
+    """Path to a Muse Glimmer 1.5 QSA indexer .safetensors shard."""
+    path = value.strip()
+    if not path:
+        raise argparse.ArgumentTypeError("must name a .safetensors file")
+    return str(Path(path).expanduser())
+
+
+def parse_qsa_min_context(value):
+    """0 (always sparse past 2048-token budget) or a token threshold up to 1M."""
+    try:
+        tokens = int(value)
+    except ValueError:
+        tokens = -1
+    if not 0 <= tokens <= MAX_CONTEXT_TOKENS:
+        raise argparse.ArgumentTypeError(
+            f"must be an integer from 0 to {MAX_CONTEXT_TOKENS} (default: 16384)"
+        )
+    return tokens
+
+
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
@@ -848,6 +869,33 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--sparse-global-pages"),
     ),
     ServeOption(
+        "--qsa-indexer",
+        "memory",
+        dict(
+            type=parse_qsa_indexer,
+            default=None,
+            metavar="PATH",
+            help="path to Muse Glimmer 1.5 QSA block-sparse indexer weights "
+            "(model-qsa-indexer.safetensors; 13 global layers, budget=2048, "
+            "4-token blocks); omitted disables QSA (default: none)",
+        ),
+        engine=EngineArgument("--qsa-indexer"),
+    ),
+    ServeOption(
+        "--qsa-min-context",
+        "memory",
+        dict(
+            type=parse_qsa_min_context,
+            default=None,
+            metavar="TOKENS",
+            help="dynamic context threshold for --qsa-indexer: below this token "
+            "count global layers run dense with zero sparse-attention overhead "
+            "(default: 16384; 0 enables sparse attention immediately past the "
+            "2048-token budget)",
+        ),
+        engine=EngineArgument("--qsa-min-context"),
+    ),
+    ServeOption(
         "--state-format",
         "memory",
         dict(
@@ -1362,6 +1410,10 @@ def check_serve_arguments(parser, args):
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
+        )
+    if args.qsa_indexer is not None and args.sparse_global_pages:
+        parser.error(
+            "--qsa-indexer and --sparse-global-pages cannot be enabled together"
         )
 
 

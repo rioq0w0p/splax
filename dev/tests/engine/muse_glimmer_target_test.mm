@@ -273,12 +273,14 @@ struct Run final {
 // A runtime over the loaded model, its KV and state for one request.
 class Harness final {
 public:
-  Harness(metal::MetalBackend &backend, model::LoadedModel &model, kv::Format kvFormat = kv::Format::BFloat16)
+  Harness(metal::MetalBackend &backend, model::LoadedModel &model, kv::Format kvFormat = kv::Format::BFloat16,
+          std::filesystem::path qsaIndexerPath = {}, uint32_t qsaMinContext = 16384)
       : backend_(backend), model_(model), operators_(backend.capabilities(), ops::Int8Activations::Off),
         governor_(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
         claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})),
         hidden_(std::visit([](const auto &layout) { return layout.hiddenSize; }, model.descriptor.target)),
-        vocabulary_(std::visit([](const auto &layout) { return layout.vocabularySize; }, model.descriptor.target)) {
+        vocabulary_(std::visit([](const auto &layout) { return layout.vocabularySize; }, model.descriptor.target)),
+        qsaIndexerPath_(std::move(qsaIndexerPath)), qsaMinContext_(qsaMinContext) {
     const kv::Layout layout = model.targetKvLayout(kvFormat);
     const uint32_t extent = layout.maximumExtentPages();
     lanePages_ = (kPromptRows + 2 * kv::kPageTokens - 1) / kv::kPageTokens;
@@ -302,6 +304,8 @@ public:
   // not end the request, so the step runs whatever the seeded head selects.
   Run run(std::span<const uint32_t> ids, std::span<const uint32_t> commands, uint32_t passes, bool decodes = false) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
+    context.qsaIndexerPath = qsaIndexerPath_;
+    context.qsaMinContext = qsaMinContext_;
     model::Runtime executor(context);
     require(executor.commandLimits().commandRows == kCommandRows,
             "a prefill command holds another count of rows than the prompt's commands are cut for");
@@ -361,6 +365,8 @@ public:
   // prompt selected.
   std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
+    context.qsaIndexerPath = qsaIndexerPath_;
+    context.qsaMinContext = qsaMinContext_;
     model::Runtime executor(context);
     const auto lanes = static_cast<uint32_t>(prompts.size());
     std::vector<std::vector<uint32_t>> tables(lanes);
@@ -431,6 +437,8 @@ private:
   uint32_t hidden_ = 0;
   uint32_t vocabulary_ = 0;
   uint32_t lanePages_ = 0;
+  std::filesystem::path qsaIndexerPath_;
+  uint32_t qsaMinContext_ = 16384;
   uint64_t id_ = 0;
 };
 
@@ -634,6 +642,61 @@ int runComparisons(Loaded &loaded) {
         hybridOk ? "" : "FAIL: ", hRun.firstToken, selected, hPromptKl, hSplitKl, nPromptKl, hDecodeKl, nDecodeKl,
         hLanesOk ? "ok" : "FAIL");
     failures += !hybridOk;
+  }
+  {
+    // Synthetic QSA indexer shard matching the 8-layer fixture (global layers 3, 7, hidden 768).
+    const std::filesystem::path qsaPath = loaded.root.path() / "model-qsa-indexer.safetensors";
+    {
+      constexpr uint32_t kQsaRows = 640;
+      constexpr uint32_t kQsaDim = 128;
+      std::vector<test::SyntheticTensor> qsaTensors;
+      for (const uint32_t layer : {3u, 7u}) {
+        const std::string base = "model.language_model.layers." + std::to_string(layer) + ".self_attn.indexer.";
+        qsaTensors.push_back({base + "index_qk_proj.weight", "BF16", {kQsaRows, layout.hiddenSize}});
+        qsaTensors.push_back({base + "q_layernorm.weight", "BF16", {kQsaDim}});
+        qsaTensors.push_back({base + "k_layernorm.weight", "BF16", {kQsaDim}});
+      }
+      test::writeSyntheticShard(qsaPath, qsaTensors, test::SyntheticFill::Hashed);
+    }
+    // 1. Dynamic threshold bypass (--qsa-min-context 16384 on 3072-token prompt + decode):
+    //    must match dense baseline bit-for-bit!
+    {
+      Harness qsaBypass(loaded.backend, loaded.model, kv::Format::BFloat16, qsaPath, 16384);
+      const Run bRun = qsaBypass.run(ids, whole, 1, true);
+      const bool bypassExact = (bRun.logits == run.logits && bRun.decoded == run.decoded && bRun.captured == run.captured);
+      std::printf("%sQSA threshold bypass (min-context 16384 on 3072 tokens): %s\n",
+                  bypassExact ? "" : "FAIL: ", bypassExact ? "bit-exact match with dense baseline" : "DIVERGED");
+      failures += !bypassExact;
+    }
+    // 2. Active QSA sparse attention (--qsa-min-context 0 -> top-512 of 768 blocks) across all 4 KV formats:
+    for (const auto &[fmt, name] : {std::pair{kv::Format::HybridQ4, "hybrid-q4"},
+                                    std::pair{kv::Format::BFloat16, "bf16"},
+                                    std::pair{kv::Format::Int8, "int8"},
+                                    std::pair{kv::Format::Nvfp4, "nvfp4"}}) {
+      Harness qsaActive(loaded.backend, loaded.model, fmt, qsaPath, 0);
+      const Run qRun = qsaActive.run(ids, whole, 1, true);
+      const Run qSplit = qsaActive.run(ids, std::array<uint32_t, 2>{kSplitRow, kPromptRows - kSplitRow}, 1);
+      const auto qLanes = qsaActive.runLanes(lanePrompts(loaded.ids));
+      const bool finitePrompt = std::ranges::all_of(qRun.logits, [](float v) { return std::isfinite(v); });
+      const bool finiteDecode = std::ranges::all_of(qRun.decoded, [](float v) { return std::isfinite(v); });
+      const bool finiteSplit = std::ranges::all_of(qSplit.logits, [](float v) { return std::isfinite(v); });
+      const double qPromptKl = test::klDivergence(expected.logits(kPromptRows - 1), qRun.logits);
+      const double qSplitDiffKl = test::klDivergence(qRun.logits, qSplit.logits);
+      const double qDecodeKl = test::klDivergence(expected.logits(kPromptRows), qRun.decoded);
+      bool qLanesOk = true;
+      for (uint32_t lane = 0; lane < kLanes; ++lane) {
+        qLanesOk = qLanesOk && std::ranges::all_of(qLanes[lane][0], [](float v) { return std::isfinite(v); }) &&
+                   std::ranges::all_of(qLanes[lane][1], [](float v) { return std::isfinite(v); });
+      }
+      // On BF16, confirm QSA actually changed logits vs dense baseline (proving sparse selection ran, not bypassed).
+      const bool changedVsDense = (fmt != kv::Format::BFloat16) || (qRun.logits != run.logits);
+      const bool qsaOk = finitePrompt && finiteDecode && finiteSplit && std::isfinite(qPromptKl) &&
+                         qPromptKl <= 0.05 && std::isfinite(qDecodeKl) && qDecodeKl <= 0.05 &&
+                         std::isfinite(qSplitDiffKl) && qSplitDiffKl <= 5e-3 && qLanesOk && changedVsDense;
+      std::printf("%sQSA active (%s, min-context 0): prompt KL %.4g (split diff %.3g), decode KL %.4g, 4 lanes %s\n",
+                  qsaOk ? "" : "FAIL: ", name, qPromptKl, qSplitDiffKl, qDecodeKl, qLanesOk ? "ok" : "FAIL");
+      failures += !qsaOk;
+    }
   }
   return failures;
 }

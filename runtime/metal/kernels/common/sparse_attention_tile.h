@@ -35,12 +35,12 @@ constant uint SplashSparseSplitBlocks = SPLASH_SPARSE_SPLIT_BLOCKS;
 constant uint SplashSparseMinimumSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
 constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
-template <typename CacheElement, uint QueryHeadsPerKVHead> struct SplashSparseStep {
-  // 32 tokens, or 16 of a group of twelve staged BF16: there 32 took a 12-core
-  // M6 14-20% more a verify layer at four lanes of 8 rows, if 11-15% less at
-  // four of 16 and at eight, and a 16-core M5 Pro from 5% less to 2% more.
+template <typename CacheElement, uint QueryHeadsPerKVHead, uint HeadDim = 256> struct SplashSparseStep {
+  // 32 tokens (8 blocks), or 16 of a group of twelve staged BF16 at HeadDim=256.
+  // At HeadDim<=128 (Muse Glimmer 1.5, G=16, D=128), 32 tokens fit in ~21 KiB SRAM
+  // with 256 softmax lanes (1 per thread) for every format.
   static constexpr constant uint Blocks =
-      sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 || QueryHeadsPerKVHead <= 8 ? 8 : 4;
+      HeadDim <= 128 || sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 || QueryHeadsPerKVHead <= 8 ? 8 : 4;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
 };
 
@@ -96,8 +96,8 @@ inline uint splash_sparse_list_count(device const uint *counts, uint stride, uin
 template <typename CacheElement, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
 struct SplashSparseScratch {
   static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
-  static constexpr constant uint Blocks = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Blocks;
-  static constexpr constant uint Tokens = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Tokens;
+  static constexpr constant uint Blocks = SplashSparseStep<CacheElement, QueryHeadsPerKVHead, HeadDim>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<CacheElement, QueryHeadsPerKVHead, HeadDim>::Tokens;
   using Stored = typename SplashKvFormat<CacheElement>::Stored;
   using Scale = typename SplashKvFormat<CacheElement>::Scale;
   uint entries[Blocks];
@@ -117,8 +117,8 @@ struct SplashSparseScratch {
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
 struct SplashSparseScratch<bfloat, QueryHeadsPerKVHead, RowsPerTile, HeadDim> {
   static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
-  static constexpr constant uint Blocks = SplashSparseStep<bfloat, QueryHeadsPerKVHead>::Blocks;
-  static constexpr constant uint Tokens = SplashSparseStep<bfloat, QueryHeadsPerKVHead>::Tokens;
+  static constexpr constant uint Blocks = SplashSparseStep<bfloat, QueryHeadsPerKVHead, HeadDim>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<bfloat, QueryHeadsPerKVHead, HeadDim>::Tokens;
   uint entries[Blocks];
   device const bfloat *key_rows[Blocks];
   alignas(16) bfloat stage[Tokens * HeadDim];
@@ -133,8 +133,8 @@ struct SplashSparseScratch<bfloat, QueryHeadsPerKVHead, RowsPerTile, HeadDim> {
 template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
 struct SplashSparseScratch<SplashKvNvfp4, QueryHeadsPerKVHead, RowsPerTile, HeadDim> {
   static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
-  static constexpr constant uint Blocks = SplashSparseStep<SplashKvNvfp4, QueryHeadsPerKVHead>::Blocks;
-  static constexpr constant uint Tokens = SplashSparseStep<SplashKvNvfp4, QueryHeadsPerKVHead>::Tokens;
+  static constexpr constant uint Blocks = SplashSparseStep<SplashKvNvfp4, QueryHeadsPerKVHead, HeadDim>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<SplashKvNvfp4, QueryHeadsPerKVHead, HeadDim>::Tokens;
   uint entries[Blocks];
   device const uchar *key_rows[Blocks];
   device const uchar *key_scale_rows[Blocks];
@@ -159,7 +159,8 @@ inline void splash_sparse_gather_nvfp4(
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, SplashKvNvfp4>;
   static_assert(D % (2 * Format::ScaleBlock) == 0, "head dimension is whole NVFP4 scale-block pairs");
   constexpr uint RowPairs = D / (2 * Format::ScaleBlock);
-  static_assert(Tokens * RowPairs == 256, "every thread takes a code pair");
+  static_assert(Tokens * RowPairs <= 256 && 256 % (Tokens * RowPairs) == 0,
+                "every code pair maps evenly across threadgroup threads");
   for (uint p = thread_index; p < Tokens * RowPairs; p += 256) {
     const uint token = p / RowPairs;
     const uint slot = token / SplashSparseBlockTokens;
@@ -206,6 +207,36 @@ inline void splash_sparse_gather(
       data = reinterpret_cast<device const uint4 *>(row)[chunk % RowChunks];
     }
     reinterpret_cast<threadgroup uint4 *>(stage + token * D)[chunk % RowChunks] = data;
+  }
+}
+
+// Copies dimension-major values ([dim][token]) of each 4-token block into the
+// token-major stage ([token][dim]), 4 contiguous tokens per (block, dim).
+template <uint HeadDim, typename CacheElement, uint Tokens>
+inline void splash_sparse_gather_values_dim_major(
+    threadgroup typename SplashKvFormat<CacheElement>::Staged *stage,
+    device const CacheElement *const threadgroup *key_rows,
+    threadgroup const uint *entries,
+    ulong elem_delta, uint thread_index) {
+  constexpr uint D = HeadDim;
+  constexpr uint Blocks = Tokens / SplashSparseBlockTokens;
+  constexpr uint PageBlocks = SplashKvPageTokens / SplashSparseBlockTokens;
+  for (uint pair = thread_index; pair < Blocks * D; pair += 256) {
+    const uint slot = pair / D;
+    const uint d = pair % D;
+    vec<CacheElement, 4> v(0);
+    device const CacheElement *key_base = key_rows[slot];
+    if (key_base) {
+      const uint block = entries[slot] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+      const uint block_token = (block % PageBlocks) * SplashSparseBlockTokens;
+      device const CacheElement *val_slab = (key_base - ulong(block_token) * D) + elem_delta;
+      v = *reinterpret_cast<device const vec<CacheElement, 4> *>(val_slab + ulong(d) * SplashKvPageTokens + block_token);
+    }
+    const uint t0 = slot * SplashSparseBlockTokens;
+    stage[(t0 + 0) * D + d] = v.x;
+    stage[(t0 + 1) * D + d] = v.y;
+    stage[(t0 + 2) * D + d] = v.z;
+    stage[(t0 + 3) * D + d] = v.w;
   }
 }
 
@@ -320,7 +351,7 @@ inline void splash_sparse_softmax_lane(
 // publishes that metadata and
 // protects PV's stage until the next gather.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          typename CacheElement, bool Located = false>
+          typename CacheElement, bool Located = false, bool ValuesTokenMajor = true>
 inline void splash_sparse_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint first_position, uint first_row, uint active_rows,
@@ -330,8 +361,8 @@ inline void splash_sparse_attention_tile(
     threadgroup SplashSparseScratch<CacheElement, QueryHeadsPerKVHead, RowsPerTile, HeadDim> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint thread_index) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  constexpr ushort N = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Tokens;
-  constexpr uint Blocks = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Blocks;
+  constexpr ushort N = SplashSparseStep<CacheElement, QueryHeadsPerKVHead, HeadDim>::Tokens;
+  constexpr uint Blocks = SplashSparseStep<CacheElement, QueryHeadsPerKVHead, HeadDim>::Blocks;
   constexpr ushort D = HeadDim;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr bool Nvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
@@ -465,9 +496,13 @@ inline void splash_sparse_attention_tile(
       splash_sparse_gather_nvfp4<KVHeads, HeadDim, N>(
           scratch.stage, scratch.key_rows, scratch.key_scale_rows, addressing.values_offset,
           addressing.value_scales_offset - addressing.key_scales_offset, thread_index);
-    } else {
+    } else if constexpr (ValuesTokenMajor) {
       splash_sparse_gather<HeadDim, CacheElement, N>(
           scratch.stage, scratch.key_rows, addressing.values_offset / sizeof(CacheElement), thread_index);
+    } else {
+      splash_sparse_gather_values_dim_major<HeadDim, CacheElement, N>(
+          scratch.stage, scratch.key_rows, scratch.entries, addressing.values_offset / sizeof(CacheElement),
+          thread_index);
     }
     threadgroup const float *k_scales = nullptr;
     threadgroup const float *v_scales = nullptr;

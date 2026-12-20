@@ -155,6 +155,10 @@ struct RuntimeContext final {
   // Opt-in Quest QK block-sparse global attention page budget (--sparse-global-pages);
   // 0 disables (dense attention).
   uint32_t sparseGlobalPages = 0;
+  // Opt-in Muse Glimmer 1.5 QSA indexer weights (--qsa-indexer) and dynamic
+  // threshold bypass (--qsa-min-context; default 16384 = dense below 16K).
+  std::filesystem::path qsaIndexerPath{};
+  uint32_t qsaMinContext = MUSE_QSA_DEFAULT_MIN_CONTEXT;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -243,7 +247,8 @@ plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
                      kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
                      uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true,
-                     uint32_t sparseGlobalPages = 0);
+                     uint32_t sparseGlobalPages = 0, std::filesystem::path qsaIndexerPath = {},
+                     uint32_t qsaMinContext = MUSE_QSA_DEFAULT_MIN_CONTEXT);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
@@ -253,7 +258,9 @@ plannedRuntimeMemory(const LoadedModel &model,
                                                    ops::GdnStateFormat stateFormat, StreamedParts parts,
                                                    uint32_t lanes = ExecutionLimits::defaultLanes,
                                                    bool shardedSelection = true,
-                                                   uint32_t sparseGlobalPages = 0);
+                                                   uint32_t sparseGlobalPages = 0,
+                                                   std::filesystem::path qsaIndexerPath = {},
+                                                   uint32_t qsaMinContext = MUSE_QSA_DEFAULT_MIN_CONTEXT);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

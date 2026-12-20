@@ -37,9 +37,22 @@ QuestAllocationSizes questAllocationSizes(const QwenTargetGeometry &geometry) no
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const MuseGlimmerLayout &, const QwenTargetGeometry &geometry,
                                               uint32_t, uint64_t) {
-  const QuestAllocationSizes s = questAllocationSizes(geometry);
-  if (!s.cacheBytes) return {};
-  return {.decode = s.cacheBytes + s.scoresBytes + s.selectedBytes};
+  QwenTargetScratchBytes result;
+  if (const QuestAllocationSizes s = questAllocationSizes(geometry); s.cacheBytes) {
+    result.decode += s.cacheBytes + s.scoresBytes + s.selectedBytes;
+  }
+  if (!geometry.qsaIndexerPath.empty()) {
+    const uint32_t globalLayers = geometry.kvLayout.pageSlots();
+    const MuseQsaAllocationSizes qsa = museQsaAllocationSizes(
+        globalLayers, geometry.lanes, geometry.contextTokens(), geometry.stepRows(),
+        ExecutionLimits::prefillTokenBudget);
+    const uint64_t weightBytes =
+        uint64_t{globalLayers} *
+        (uint64_t{MUSE_QSA_HEADS + MUSE_QSA_KV_HEADS} * MUSE_QSA_HEAD_DIM * geometry.hiddenSize * sizeof(uint16_t) +
+         2ULL * MUSE_QSA_HEAD_DIM * sizeof(float));
+    result.decode += qsa.totalScratchBytes() + weightBytes;
+  }
+  return result;
 }
 
 MuseGlimmerTarget::MuseGlimmerTarget(const MuseGlimmerWeights &weights, const QwenTargetGeometry &geometry,
@@ -64,22 +77,54 @@ MuseGlimmerTarget::MuseGlimmerTarget(const MuseGlimmerWeights &weights, const Qw
         backend_.allocateBuffer(s.selectedBytes, metal::BufferStorage::Private, "quest-selected-pages");
     writeScratchConstants();
   }
+  if (!geometry_.qsaIndexerPath.empty()) {
+    qsaWeights_ = loadMuseQsaIndexer(geometry_.qsaIndexerPath, backend_, geometry_.layers,
+                                     geometry_.kvLayout.windowedLayers, geometry_.hiddenSize);
+    const MuseQsaAllocationSizes qsa = museQsaAllocationSizes(
+        geometry_.kvLayout.pageSlots(), geometry_.lanes, geometry_.contextTokens(), geometry_.stepRows(),
+        ExecutionLimits::prefillTokenBudget);
+    qsaBuffers_ = allocateMuseQsaBuffers(backend_, qsa);
+  }
 }
 
 QwenTargetScratchBytes MuseGlimmerTarget::allocatedScratchBytes() const noexcept {
-  if (!questBuffers_) return {};
-  return {.decode = questBuffers_.cache.sizeBytes() + questBuffers_.scores.sizeBytes() +
-                    questBuffers_.selectedPages.sizeBytes()};
+  uint64_t decode = 0;
+  if (questBuffers_) {
+    decode += questBuffers_.cache.sizeBytes() + questBuffers_.scores.sizeBytes() +
+              questBuffers_.selectedPages.sizeBytes();
+  }
+  if (qsaBuffers_) {
+    decode += qsaBuffers_.allocatedBytes() + qsaWeights_.allocatedBytes;
+  }
+  return {.decode = decode};
 }
 
 std::vector<metal::MetalBuffer> MuseGlimmerTarget::scratchBuffers() const {
-  if (!questBuffers_) return {};
-  return {questBuffers_.cache, questBuffers_.scores, questBuffers_.selectedPages};
+  std::vector<metal::MetalBuffer> result;
+  if (questBuffers_) {
+    result.push_back(questBuffers_.cache);
+    result.push_back(questBuffers_.scores);
+    result.push_back(questBuffers_.selectedPages);
+  }
+  if (qsaBuffers_) {
+    const auto qsaBufs = qsaBuffers_.buffers();
+    result.insert(result.end(), qsaBufs.begin(), qsaBufs.end());
+  }
+  return result;
 }
 
 void MuseGlimmerTarget::writeScratchConstants() {
   if (questBuffers_.cache && questBuffers_.cache.contents())
     std::memset(questBuffers_.cache.contents(), 0, questBuffers_.cache.sizeBytes());
+  if (qsaBuffers_) qsaBuffers_.resetCacheAndPending();
+}
+
+void MuseGlimmerTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
+                                       const ops::StepRows &step) const {
+  QwenTarget::addStateCommit(graph, buffers, step);
+  if (!qsaBuffers_ || buffers.basePageTables.empty()) return;
+  addMuseQsaCommit(graph, qsaBuffers_, ops::laneTable({buffers.basePageTables}), buffers.retainedRows,
+                   buffers.laneRows, buffers.laneIds, buffers.committedPositions);
 }
 
 std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGraph &graph,
@@ -144,7 +189,23 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
     normalized = ops::Normalization::addRms(step.graph, {stream, geometry_.residualElement()}, layer.inputNorm,
                                             b.normalized, width, step.rows, b.linearScratch,
                                             linear.plan(layer.mixer.inputProjection, step.rows).input());
-  addPrefillMixer(step, layer.mixer, *normalized, BlockOutput{sublayerOutput, {}});
+  std::vector<ops::AttentionBlocks> qsaBlocks;
+  if (qsaWeights_ && qsaBuffers_ && !geometry_.kvLayout.windowed(index)) {
+    const uint32_t globalSlot = geometry_.kvLayout.slot(index);
+    std::vector<MuseQsaStepSequence> qsaSeqs;
+    qsaSeqs.reserve(step.sequences.size());
+    for (size_t s = 0; s < step.sequences.size(); ++s) {
+      const QwenTargetPrefillSequence &seq = step.sequences[s];
+      const uint32_t lists = step.qsaAttention ? step.qsaAttention->sequences()[s].lists() : 0u;
+      const uint32_t seqRows = step.decode ? seq.chunk.chunk_tokens : seq.rows;
+      qsaSeqs.push_back({seq.stateLane, seq.rowBegin, seqRows, static_cast<uint32_t>(seq.chunk.committed_tokens), lists});
+    }
+    qsaBlocks = addMuseQsaStep(backend_, step.graph, linear, qsaWeights_, qsaBuffers_, globalSlot, b.normalized,
+                               step.pageTables.front(), b.laneRows,
+                               step.decode ? step.decode->tree : metal::MetalBuffer{}, qsaSeqs, step.rows,
+                               geometry_.qsaMinContext, step.decode != nullptr);
+  }
+  addPrefillMixer(step, layer.mixer, *normalized, BlockOutput{sublayerOutput, {}}, qsaBlocks);
   const metal::MetalBuffer output = addReadResidual(step, stream, b.hidden[1]);
   const ops::PreparedInput ffnInput = ops::Normalization::addRmsResidualRms(
       step.graph, sublayerOutput, layer.attentionPostNorm, output, layer.ffnNorm, b.normalized, width,

@@ -95,6 +95,7 @@ struct CompiledAttention final {
   kv::Formats formats = kv::kElementFormats;
   bool gatesAfterQueries = false;
   double normEpsilon = SPLASH_RMS_EPSILON;
+  bool supportsExternalSparse = false;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -106,7 +107,7 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4) | kv::formatBit(kv::Format::HybridQ4),
-                      true, SPLASH_RMS_EPSILON_E5},
+                      true, SPLASH_RMS_EPSILON_E5, true},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -145,7 +146,7 @@ const CompiledAttention &compiledAttention(uint32_t queryHeads, kv::Layout layou
       continue;
     if ((!variant.rotated && !compiled.unrotated) ||
         (variant.windowTokens && variant.windowTokens != compiled.windowTokens) ||
-        (variant.selectedBlocks && !selectsBlocks(layout)))
+        (variant.selectedBlocks && !selectsBlocks(layout) && !compiled.supportsExternalSparse))
       throw std::invalid_argument("no attention kernel for the layer's variant");
     return compiled;
   }
@@ -360,11 +361,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     for (const kv::ChunkedPrefillParams &chunk : sequences)
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
-  const bool sparse = selectsBlocks(layout);
+  const bool externalSparse = !selectsBlocks(layout) && variant.selectedBlocks != 0 && kernel.supportsExternalSparse;
+  const bool sparse = selectsBlocks(layout) || externalSparse;
   // A part's costs of a prompt chunk, where the device runs it in parts. The parts are compiled for the quads
   // layout alone (chunk_attention_tile.h): a row that gives a family of other lanes their costs is refused.
   const std::optional<ChunkPartCosts> &costs = sparse ? calibration.chunkListPart : calibration.chunkPart;
-  const bool inParts = step == StepKind::Prefill && costs;
+  const bool inParts = step == StepKind::Prefill && costs && !externalSparse;
   if (inParts && calibration.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
   const uint32_t headGroup = queryHeads / layout.kvHeads;
@@ -484,7 +486,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
                                     suffix + (kernel.sinks ? "_sinks" : ""));
-  if (step == StepKind::Decode && decodeStepSplits(plan.sequenceCount_, layout.reads)) {
+  if (step == StepKind::Decode && !sparse && decodeStepSplits(plan.sequenceCount_, layout.reads)) {
     const DecodeTileCosts &tile = calibration.denseDecodeTile;
     if (!calibration.cores || !tile.residentPerFourCores)
       throw std::invalid_argument("a decode step's splits take its tile's costs and a device's cores");
