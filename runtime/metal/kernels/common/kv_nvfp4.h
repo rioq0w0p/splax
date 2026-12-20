@@ -104,17 +104,59 @@ inline uint splash_nvfp4_pair_word(uint byte, float scaled, uint nan2) {
 
 // One block's 16 values: its 8 code bytes `codes` (dimension 2j in byte j's
 // low nibble) at its scale byte, as 16 BF16s, the low dimensions first.
+constant uint SplashNvfp4PairBits[256] = {
+    0x00000000u, 0x00003f00u, 0x00003f80u, 0x00003fc0u, 0x00004000u, 0x00004040u, 0x00004080u, 0x000040c0u,
+    0x00008000u, 0x0000bf00u, 0x0000bf80u, 0x0000bfc0u, 0x0000c000u, 0x0000c040u, 0x0000c080u, 0x0000c0c0u,
+    0x3f000000u, 0x3f003f00u, 0x3f003f80u, 0x3f003fc0u, 0x3f004000u, 0x3f004040u, 0x3f004080u, 0x3f0040c0u,
+    0x3f008000u, 0x3f00bf00u, 0x3f00bf80u, 0x3f00bfc0u, 0x3f00c000u, 0x3f00c040u, 0x3f00c080u, 0x3f00c0c0u,
+    0x3f800000u, 0x3f803f00u, 0x3f803f80u, 0x3f803fc0u, 0x3f804000u, 0x3f804040u, 0x3f804080u, 0x3f8040c0u,
+    0x3f808000u, 0x3f80bf00u, 0x3f80bf80u, 0x3f80bfc0u, 0x3f80c000u, 0x3f80c040u, 0x3f80c080u, 0x3f80c0c0u,
+    0x3fc00000u, 0x3fc03f00u, 0x3fc03f80u, 0x3fc03fc0u, 0x3fc04000u, 0x3fc04040u, 0x3fc04080u, 0x3fc040c0u,
+    0x3fc08000u, 0x3fc0bf00u, 0x3fc0bf80u, 0x3fc0bfc0u, 0x3fc0c000u, 0x3fc0c040u, 0x3fc0c080u, 0x3fc0c0c0u,
+    0x40000000u, 0x40003f00u, 0x40003f80u, 0x40003fc0u, 0x40004000u, 0x40004040u, 0x40004080u, 0x400040c0u,
+    0x40008000u, 0x4000bf00u, 0x4000bf80u, 0x4000bfc0u, 0x4000c000u, 0x4000c040u, 0x4000c080u, 0x4000c0c0u,
+    0x40400000u, 0x40403f00u, 0x40403f80u, 0x40403fc0u, 0x40404000u, 0x40404040u, 0x40404080u, 0x404040c0u,
+    0x40408000u, 0x4040bf00u, 0x4040bf80u, 0x4040bfc0u, 0x4040c000u, 0x4040c040u, 0x4040c080u, 0x4040c0c0u,
+    0x40800000u, 0x40803f00u, 0x40803f80u, 0x40803fc0u, 0x40804000u, 0x40804040u, 0x40804080u, 0x408040c0u,
+    0x40808000u, 0x4080bf00u, 0x4080bf80u, 0x4080bfc0u, 0x4080c000u, 0x4080c040u, 0x4080c080u, 0x4080c0c0u,
+    0x40c00000u, 0x40c03f00u, 0x40c03f80u, 0x40c03fc0u, 0x40c04000u, 0x40c04040u, 0x40c04080u, 0x40c040c0u,
+    0x40c08000u, 0x40c0bf00u, 0x40c0bf80u, 0x40c0bfc0u, 0x40c0c000u, 0x40c0c040u, 0x40c0c080u, 0x40c0c0c0u,
+    0x80000000u, 0x80003f00u, 0x80003f80u, 0x80003fc0u, 0x80004000u, 0x80004040u, 0x80004080u, 0x800040c0u,
+    0x80008000u, 0x8000bf00u, 0x8000bf80u, 0x8000bfc0u, 0x8000c000u, 0x8000c040u, 0x8000c080u, 0x8000c0c0u,
+    0xbf000000u, 0xbf003f00u, 0xbf003f80u, 0xbf003fc0u, 0xbf004000u, 0xbf004040u, 0xbf004080u, 0xbf0040c0u,
+    0xbf008000u, 0xbf00bf00u, 0xbf00bf80u, 0xbf00bfc0u, 0xbf00c000u, 0xbf00c040u, 0xbf00c080u, 0xbf00c0c0u,
+    0xbf800000u, 0xbf803f00u, 0xbf803f80u, 0xbf803fc0u, 0xbf804000u, 0xbf804040u, 0xbf804080u, 0xbf8040c0u,
+    0xbf808000u, 0xbf80bf00u, 0xbf80bf80u, 0xbf80bfc0u, 0xbf80c000u, 0xbf80c040u, 0xbf80c080u, 0xbf80c0c0u,
+    0xbfc00000u, 0xbfc03f00u, 0xbfc03f80u, 0xbfc03fc0u, 0xbfc04000u, 0xbfc04040u, 0xbfc04080u, 0xbfc040c0u,
+    0xbfc08000u, 0xbfc0bf00u, 0xbfc0bf80u, 0xbfc0bfc0u, 0xbfc0c000u, 0xbfc0c040u, 0xbfc0c080u, 0xbfc0c0c0u,
+    0xc0000000u, 0xc0003f00u, 0xc0003f80u, 0xc0003fc0u, 0xc0004000u, 0xc0004040u, 0xc0004080u, 0xc00040c0u,
+    0xc0008000u, 0xc000bf00u, 0xc000bf80u, 0xc000bfc0u, 0xc000c000u, 0xc000c040u, 0xc000c080u, 0xc000c0c0u,
+    0xc0400000u, 0xc0403f00u, 0xc0403f80u, 0xc0403fc0u, 0xc0404000u, 0xc0404040u, 0xc0404080u, 0xc04040c0u,
+    0xc0408000u, 0xc040bf00u, 0xc040bf80u, 0xc040bfc0u, 0xc040c000u, 0xc040c040u, 0xc040c080u, 0xc040c0c0u,
+    0xc0800000u, 0xc0803f00u, 0xc0803f80u, 0xc0803fc0u, 0xc0804000u, 0xc0804040u, 0xc0804080u, 0xc08040c0u,
+    0xc0808000u, 0xc080bf00u, 0xc080bf80u, 0xc080bfc0u, 0xc080c000u, 0xc080c040u, 0xc080c080u, 0xc080c0c0u,
+    0xc0c00000u, 0xc0c03f00u, 0xc0c03f80u, 0xc0c03fc0u, 0xc0c04000u, 0xc0c04040u, 0xc0c04080u, 0xc0c040c0u,
+    0xc0c08000u, 0xc0c0bf00u, 0xc0c0bf80u, 0xc0c0bfc0u, 0xc0c0c000u, 0xc0c0c040u, 0xc0c0c080u, 0xc0c0c0c0u,
+};
+inline uint splash_nvfp4_expand_byte(uint byte, bfloat2 scale2, uint nan2) {
+  const uint bits = SplashNvfp4PairBits[byte];
+  return as_type<uint>(as_type<bfloat2>(bits) * scale2) | (bits & 0x80008000u) | nan2;
+}
+
+// One block's 16 values: its 8 code bytes `codes` (dimension 2j in byte j's
+// low nibble) at its scale byte, as 16 BF16s, the low dimensions first.
 inline void splash_nvfp4_expand(uint2 codes, uint scale_byte, thread uint4 &low, thread uint4 &high) {
-  const float scaled = splash_nvfp4_scaled_of(scale_byte);
+  const bfloat scale = bfloat(float(as_type<half>(ushort((scale_byte & 0x7Fu) << 7))) * 256.0f);
+  const bfloat2 scale2 = bfloat2(scale);
   const uint nan = uint(splash_nvfp4_nan_bits(scale_byte));
   const uint nan2 = nan | (nan << 16);
-  const uint w0 = codes.x, w1 = codes.y;
-  low = uint4(splash_nvfp4_pair_word(w0 & 0xFFu, scaled, nan2),
-              splash_nvfp4_pair_word((w0 >> 8) & 0xFFu, scaled, nan2),
-              splash_nvfp4_pair_word((w0 >> 16) & 0xFFu, scaled, nan2),
-              splash_nvfp4_pair_word(w0 >> 24, scaled, nan2));
-  high = uint4(splash_nvfp4_pair_word(w1 & 0xFFu, scaled, nan2),
-               splash_nvfp4_pair_word((w1 >> 8) & 0xFFu, scaled, nan2),
-               splash_nvfp4_pair_word((w1 >> 16) & 0xFFu, scaled, nan2),
-               splash_nvfp4_pair_word(w1 >> 24, scaled, nan2));
+  const uchar4 b0 = as_type<uchar4>(codes.x), b1 = as_type<uchar4>(codes.y);
+  low = uint4(splash_nvfp4_expand_byte(b0.x, scale2, nan2),
+              splash_nvfp4_expand_byte(b0.y, scale2, nan2),
+              splash_nvfp4_expand_byte(b0.z, scale2, nan2),
+              splash_nvfp4_expand_byte(b0.w, scale2, nan2));
+  high = uint4(splash_nvfp4_expand_byte(b1.x, scale2, nan2),
+               splash_nvfp4_expand_byte(b1.y, scale2, nan2),
+               splash_nvfp4_expand_byte(b1.z, scale2, nan2),
+               splash_nvfp4_expand_byte(b1.w, scale2, nan2));
 }
