@@ -270,6 +270,14 @@ struct Layout final {
   // a block index.
   // A window bounds some layers but not all, and a block index lives in a
   // block's one page, so a windowed layout has none.
+  [[nodiscard]] constexpr Layout withFormat(Format target) const noexcept {
+    Layout out = *this;
+    out.format = target;
+    if (const FormatFacts *facts = formatFacts(target); facts && facts->tokenMajorValuesOnly)
+      out.valuesTokenMajor = true;
+    return out;
+  }
+
   [[nodiscard]] constexpr bool valid() const noexcept {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
            (!formatFacts(format)->tokenMajorValuesOnly || valuesTokenMajor) &&

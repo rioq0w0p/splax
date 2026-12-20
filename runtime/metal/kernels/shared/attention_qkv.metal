@@ -91,9 +91,13 @@ ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, f
 // head's queries, their whole heads rotated (64 pairs) or unrotated, whose q/k
 // norms are of epsilon 1e-5 (Muse Glimmer's).
 ATTENTION_QKV_FORMATS(_kv2_g16_d128_e5_f32, 32, 2, 128, 64, true, float, false, RmsEpsilonE5, true)
+ATTENTION_QKV(attention_nvfp4_qkv_kv2_g16_d128_e5_f32, 32, 2, 128, 64, true, float, SplashKvNvfp4, true,
+              RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, int8_t, false,
                    RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, bfloat, false,
+                   RmsEpsilonE5, true)
+ATTENTION_QKV_NOPE(attention_nvfp4_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, SplashKvNvfp4, true,
                    RmsEpsilonE5, true)
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE

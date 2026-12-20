@@ -23,7 +23,7 @@
     threadgroup SplashChunkScratch<HeadDim> scratch;                                                                 \
     splash_attention_chunk_phase<Heads, Group, HeadDim, Window, true, CacheElement, Int8Queries, GatesAfterQueries>( \
         queries, partials, statistics, packed_qkv, hidden, layout, params, page_tables, scratch, group, lane,        \
-        simd_group);                                                                                                 \
+        simd_group, nullptr);                                                                                        \
   }
 #define ATTENTION_CHUNK_GATED(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                        \
   ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, false)
@@ -39,7 +39,7 @@
     threadgroup SplashChunkScratch<HeadDim> scratch;                                                                 \
     splash_attention_chunk_phase<Heads, Group, HeadDim, Window, false, CacheElement, Int8Queries>(                   \
         queries, partials, statistics, packed_qkv, hidden, layout, params, page_tables, scratch, group, lane,        \
-        simd_group, sinks);                                                                                          \
+        simd_group, nullptr, sinks);                                                                                 \
   }
 // A geometry's splits (SPLASH_ATTENTION_DENSE_GEOMETRIES): INT8 and BF16
 // pages, and INT8 pages with INT8 queries.
@@ -48,6 +48,22 @@
   ATTENTION_CHUNK_##Output(attention_q8q_chunk##Suffix, Heads, Group, HeadDim, Window, int8_t, true)                 \
   ATTENTION_CHUNK_##Output(attention_bf16_chunk##Suffix, Heads, Group, HeadDim, Window, bfloat, false)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(ATTENTION_CHUNKS)
+#define ATTENTION_CHUNK_NVFP4_GATES_AFTER_QUERIES(Name, Heads, Group, HeadDim, Window)                               \
+  kernel void Name(device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                       \
+                   device float *statistics [[buffer(2)]], device const bfloat *packed_qkv [[buffer(3)]],            \
+                   device bfloat *hidden [[buffer(4)]], device const SplashLaneRows *layout [[buffer(5)]],           \
+                   constant SplashAttentionChunkParams &params [[buffer(6)]],                                        \
+                   constant ulong *page_tables [[buffer(7)]], uint group [[threadgroup_position_in_grid]],           \
+                   ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup SplashChunkScratch<HeadDim> scratch;                                                                 \
+    alignas(16) threadgroup bfloat nvfp4_stage[SplashKvPageTokens * HeadDim];                                        \
+    splash_attention_chunk_phase<Heads, Group, HeadDim, Window, true, SplashKvNvfp4, false, true>(                   \
+        queries, partials, statistics, packed_qkv, hidden, layout, params, page_tables, scratch, group, lane,        \
+        simd_group, nvfp4_stage);                                                                                    \
+  }
+ATTENTION_CHUNK_NVFP4_GATES_AFTER_QUERIES(attention_nvfp4_chunk_kv2_g16_d128, 2, 16, 128, 0)
+ATTENTION_CHUNK_NVFP4_GATES_AFTER_QUERIES(attention_nvfp4_chunk_kv2_g16_d128_w2047, 2, 16, 128, 2047)
+#undef ATTENTION_CHUNK_NVFP4_GATES_AFTER_QUERIES
 #undef ATTENTION_CHUNKS
 #undef ATTENTION_CHUNK_SINKS
 #undef ATTENTION_CHUNK_GATES_AFTER_QUERIES

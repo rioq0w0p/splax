@@ -21,7 +21,8 @@ inline void splash_attention_split_phase(
     constant SplashAttentionSplits &splits, constant ulong *page_tables,
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
-    threadgroup atomic_uint *rescale, uint3 group, uint thread_index) {
+    threadgroup atomic_uint *rescale, uint3 group, uint thread_index,
+    threadgroup bfloat *nvfp4_stage = nullptr) {
   constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(QueryHeadsPerKVHead);
   static_assert(QueryHeadsPerKVHead <= 16, "a dense tile's parts take a group of at most sixteen");
   static_assert(Parts <= SPLASH_ATTENTION_DENSE_PARTS, "a list holds a place for every part of a dispatch's splits");
@@ -42,7 +43,7 @@ inline void splash_attention_split_phase(
       queries + tile.offset, splash_attention_page_table(page_tables, params, s),
       params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
-      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index);
+      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, nvfp4_stage);
 }
 
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
@@ -114,6 +115,10 @@ inline void splash_attention_reduce_phase(
   PAGED_ATTENTION_SPLIT(attention_q8q_split##Suffix, Heads, Group, HeadDim, Window, int8_t, true)             \
   PAGED_ATTENTION_SPLIT(attention_bf16_split##Suffix, Heads, Group, HeadDim, Window, bfloat, false)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
+#define PAGED_ATTENTION_SPLIT_NVFP4(Name, Heads, Group, HeadDim, Window)                                        kernel void Name(                                                                                                 device bfloat *queries [[buffer(0)]],                                                                         device float *partials [[buffer(1)]],                                                                         device float *statistics [[buffer(2)]],                                                                       device const SplashTreeRow *tree [[buffer(3)]],                                                               device const SplashLaneRows *layout [[buffer(4)]],                                                            constant SplashAttentionParams &params [[buffer(5)]],                                                         constant SplashAttentionSplits &splits [[buffer(6)]],                                                         constant ulong *page_tables [[buffer(7)]],                                                                    uint3 group [[threadgroup_position_in_grid]],                                                                 uint thread_index [[thread_index_in_threadgroup]]) {                                                        constexpr uint M = Group * SPLASH_ATTENTION_TILE_ROWS / SPLASH_ATTENTION_TILE_PARTS(Group);                   constexpr uint N = SplashKvPageTokens;                                                                        alignas(16) threadgroup float scores[M * N];                                                                  alignas(16) threadgroup bfloat probabilities[M * N];                                                          alignas(16) threadgroup bfloat nvfp4_stage[N * HeadDim];                                                      threadgroup float row_max[M];                                                                                 threadgroup float row_sum[M];                                                                                 threadgroup float previous_scale[M];                                                                          threadgroup atomic_uint rescale;                                                                              splash_attention_split_phase<Heads, Group, HeadDim, Window, SplashKvNvfp4, false>(                                queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,              row_max, row_sum, previous_scale, &rescale, group, thread_index, nvfp4_stage);                          }
+PAGED_ATTENTION_SPLIT_NVFP4(attention_nvfp4_split_kv2_g16_d128, 2, 16, 128, 0)
+PAGED_ATTENTION_SPLIT_NVFP4(attention_nvfp4_split_kv2_g16_d128_w2047, 2, 16, 128, 2047)
+#undef PAGED_ATTENTION_SPLIT_NVFP4
 #undef PAGED_ATTENTION_SPLITS
 #undef PAGED_ATTENTION_SPLIT
 

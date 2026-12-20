@@ -5,6 +5,7 @@
 #include "metal/kernels/common/attention_sequence.h"
 #include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/kv_nvfp4.h"
 #include "metal/kernels/common/kv_paging.h"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -389,9 +390,11 @@ inline void splash_paged_attention_tile(
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
-    SplashAttentionTree tree, uint thread_index) {
+    SplashAttentionTree tree, uint thread_index, threadgroup bfloat *nvfp4_stage = nullptr) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  static_assert(splash_kv_element_per_dimension<CacheElement>(), "the page loop reads one element a dimension");
+  constexpr bool IsNvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
+  static_assert(splash_kv_element_per_dimension<CacheElement>() || IsNvfp4,
+                "the page loop reads one element a dimension or expands NVFP4");
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr ushort N = SplashKvPageTokens;
   constexpr ushort D = HeadDim;
@@ -439,21 +442,32 @@ inline void splash_paged_attention_tile(
   auto st = tensor(page_score_tile, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto pt = tensor(probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto p0 = pt.slice<N, M>(0, 0);
-  auto key_type = tensor(static_cast<device CacheElement *>(nullptr),
-                         dextents<int, 2>{D, N}, array<int, 2>{1, D});
-  auto value_type = tensor(static_cast<device CacheElement *>(nullptr),
-                           dextents<int, 2>{N, D}, array<int, 2>{1, N});
+  auto key_type = [&]() {
+    if constexpr (IsNvfp4)
+      return tensor(nvfp4_stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+    else
+      return tensor(static_cast<device CacheElement *>(nullptr), dextents<int, 2>{D, N}, array<int, 2>{1, D});
+  }();
+  auto value_type = [&]() {
+    if constexpr (IsNvfp4)
+      return tensor(nvfp4_stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+    else
+      return tensor(static_cast<device CacheElement *>(nullptr), dextents<int, 2>{N, D}, array<int, 2>{1, N});
+  }();
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
   auto q0 = qt.template slice<D, M>(0, 0);
   auto k0 = key_type.template slice<D, N>(0, 0);
-  auto v0 = value_type.template slice<N, D>(0, 0);
+  auto v0 = [&]() {
+    if constexpr (IsNvfp4) return value_type.template slice<D, N>(0, 0);
+    else return value_type.template slice<N, D>(0, 0);
+  }();
   // QK writes a complete page score tile, the softmax applies an INT8 page's
   // key scales and PV accumulates the running output.
   constexpr auto qk_descriptor =
       matmul2d_descriptor(M, N, D, false, true, false,
                           matmul2d_descriptor::mode::multiply);
   constexpr auto pv_descriptor =
-      matmul2d_descriptor(M, D, N, false, true, true,
+      matmul2d_descriptor(M, D, N, false, !IsNvfp4, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_descriptor, execution_simdgroups<8>> qk;
   matmul2d<pv_descriptor, execution_simdgroups<8>> pv;
@@ -471,20 +485,51 @@ inline void splash_paged_attention_tile(
 
   const SplashAttentionWholePages whole =
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
+  const auto expand_nvfp4_page = [&](device const uchar *codes, device const uchar *scales) __attribute__((always_inline)) {
+    constexpr uint ScaleBlock = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
+    constexpr uint RowPairs = D / (2 * ScaleBlock);
+    constexpr uint TokenData = D / 2;
+    constexpr uint TokenScale = D / ScaleBlock;
+    constexpr uint TotalPairs = N * RowPairs;
+    for (uint p = thread_index; p < TotalPairs; p += 256) {
+      const uint token = p / RowPairs;
+      const uint pair_in_row = p % RowPairs;
+      const uint4 packed = reinterpret_cast<device const uint4 *>(codes + ulong(token) * TokenData)[pair_in_row];
+      const ushort scale_pair =
+          reinterpret_cast<device const ushort *>(scales + ulong(token) * TokenScale)[pair_in_row];
+      uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
+      splash_nvfp4_expand(packed.xy, scale_pair & 0xFFu, low0, high0);
+      splash_nvfp4_expand(packed.zw, scale_pair >> 8, low1, high1);
+      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(nvfp4_stage + token * D) + 4 * pair_in_row;
+      target[0] = low0;
+      target[1] = high0;
+      target[2] = low1;
+      target[3] = high1;
+    }
+  };
   for (uint page = page_begin; page < page_end; ++page) {
     const SplashKvPageTensors<CacheElement> tensors =
         addressing.page(page_table[page]);
     uint token_start = page * N;
-    auto kt = tensor(tensors.keys, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-    auto vt = tensor(tensors.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
-    device const float *key_scales = tensors.key_scales;
-    device const float *value_scales = tensors.value_scales;
+    device const float *key_scales = nullptr;
+    device const float *value_scales = nullptr;
+    if constexpr (Quantized) {
+      key_scales = tensors.key_scales;
+      value_scales = tensors.value_scales;
+    }
 
     auto page_scores = qk.template get_destination_cooperative_tensor<
         decltype(q0), decltype(k0), Score>();
     // One full-dimension product initializes the score CT through MPP.
-    auto ks = kt.template slice<D, N>(0, 0);
-    qk.run(q0, ks, page_scores);
+    if constexpr (IsNvfp4) {
+      expand_nvfp4_page(tensors.keys, tensors.key_scales);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      qk.run(q0, k0, page_scores);
+    } else {
+      auto kt = tensor(tensors.keys, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+      auto ks = kt.template slice<D, N>(0, 0);
+      qk.run(q0, ks, page_scores);
+    }
     page_scores.store(st.template slice<N, M>(0, 0));
     if (thread_index == 0)
       atomic_store_explicit(rescale, 0u, memory_order_relaxed);
@@ -501,6 +546,9 @@ inline void splash_paged_attention_tile(
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
+    if constexpr (IsNvfp4) {
+      expand_nvfp4_page(tensors.values, tensors.value_scales);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (atomic_load_explicit(rescale, memory_order_relaxed)) {
 #pragma unroll
@@ -511,8 +559,13 @@ inline void splash_paged_attention_tile(
         running[index] *= previous_scale[coordinates[1]];
       }
     }
-    auto vs = vt.template slice<N, D>(0, 0);
-    pv.run(p0, vs, running);
+    if constexpr (IsNvfp4) {
+      pv.run(p0, v0, running);
+    } else {
+      auto vt = tensor(tensors.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
+      auto vs = vt.template slice<N, D>(0, 0);
+      pv.run(p0, vs, running);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},

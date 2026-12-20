@@ -811,7 +811,7 @@ SERVE_OPTIONS = (
             choices=("int8", "bf16", "nvfp4"),
             default="int8",
             help="target KV cache storage (default: int8); bf16 uses about "
-            "twice the memory; nvfp4, for Qwen4-35B-A3B alone, stores the "
+            "twice the memory; nvfp4 (Qwen4-35B-A3B, Muse Glimmer 1.5) stores the "
             "4-bit KV the model was trained with, in about 0.58 times int8's "
             "memory",
         ),

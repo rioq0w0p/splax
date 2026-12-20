@@ -73,9 +73,7 @@ struct LoadedModel final {
     return descriptor.name;
   }
   [[nodiscard]] kv::Layout targetKvLayout(kv::Format format) const noexcept {
-    auto layout = descriptor.targetKvLayout;
-    layout.format = format;
-    return layout;
+    return descriptor.targetKvLayout.withFormat(format);
   }
   [[nodiscard]] CompositeStateLayout stateLayout(ops::GdnStateFormat format, bool cachedCodes = true) const noexcept {
     auto layout = descriptor.stateLayout;

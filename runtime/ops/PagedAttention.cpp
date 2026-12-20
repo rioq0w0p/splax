@@ -105,14 +105,17 @@ constexpr std::array kCompiledAttention{
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
-                      kv::kElementFormats, true, SPLASH_RMS_EPSILON_E5},
+                      kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4), true, SPLASH_RMS_EPSILON_E5},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
 // dimension and value order, in a format it is compiled for.
 bool storesLayout(const CompiledAttention &compiled, kv::Layout layout) {
+  const bool expectedTokenMajor =
+      kv::valuesTokenMajorFor(compiled.reads) ||
+      (kv::formatFacts(layout.format) && kv::formatFacts(layout.format)->tokenMajorValuesOnly);
   return compiled.kvHeads == layout.kvHeads && compiled.headDimension == layout.headDimension &&
-         kv::valuesTokenMajorFor(compiled.reads) == layout.valuesTokenMajor &&
+         expectedTokenMajor == layout.valuesTokenMajor &&
          (compiled.formats & kv::formatBit(layout.format));
 }
 

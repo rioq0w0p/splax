@@ -4,7 +4,7 @@
 
 # Splax — Apple Silicon 向け Muse Glimmer 1.5 最適化エンジン（Splash フォーク）
 
-[![Version](https://img.shields.io/badge/version-v2.0.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.0.0)
+[![Version](https://img.shields.io/badge/version-v2.1.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.1.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Upstream](https://img.shields.io/badge/upstream-incoai%2Fsplash%20v1.9.0-informational.svg)](https://github.com/incoai/splash/tree/1.9.0)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#ソースからのビルド)
@@ -17,15 +17,18 @@
 
 ### Muse Glimmer 1.5 × Apple Silicon 向けの追加機能
 
-[**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0)（Muse Glimmer 1.5 テキスト・画像・動画・LoRA・thinking budget 対応、Neural Engine FFN split、Metal 4 カーネル、永続プレフィックスキャッシュ）に、**Splax `v2.0.0`** では以下を追加しています。
+[**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0)（Muse Glimmer 1.5 テキスト・画像・動画・LoRA・thinking budget 対応、Neural Engine FFN split、Metal 4 カーネル、永続プレフィックスキャッシュ）に、**Splax `v2.1.0`** では以下を追加しています。
 
-1. **Vision / Dense Metal カーネル最適化**
+1. **Muse Glimmer 1.5 ネイティブ 4-bit NVFP4 KV キャッシュ（`--kv-format nvfp4`）** *（v2.1.0 新機能）*
+   - 全 52 層（Global NoPE 13 層＋Sliding-Window `w2047` 39 層）で Metal 4 E2M1＋E4M3（block-16）KV キャッシュに完全対応。QKV 書き込み・パスコミット・Prefill（`chunk_attention`）・Decode/Tree 検証（`paged_attention`）すべてを 8 KiB threadgroup SRAM ステージングで処理。
+   - KV ページ容量を **INT8 比 -45.5%**（32 tok ページあたり `480 KiB` vs `880 KiB`）、**BF16 比 -71.9%** まで圧縮。Global 13 層の **1M トークン文脈が約 3.66 GiB** に収まります。
+2. **Vision / Dense Metal カーネル最適化**
    - `vision_qkv_prepare` の `bfloat4` ベクトル化＋threadgroup キャッシュ RoPE
    - `dense_linear` の cooperative tensor store＋GELU-tanh の高速 `exp2`
    - `dense_attention` の base-2 lazy rescale＋16 KiB in-place タイル
-2. **HTTP `/v1/judgments` のマルチモーダル画像対応（`images` フィールド）**
+3. **HTTP `/v1/judgments` のマルチモーダル画像対応（`images` フィールド）**
    - エンジン側の `image_spans` / `pixel_provider` 対応を HTTP `/v1/judgments` に公開（`server/scoring.py` / `server/frontend.py`）。低遅延な Vision スコアリングに利用可能。
-3. **文脈認識型の日本語出力ガード（`SPLASH_JA_GUARD=1`）**
+4. **文脈認識型の日本語出力ガード（`SPLASH_JA_GUARD=1`）**
    - オプトインで日本語会話中の簡体字・英語混入を抑止しつつ、コードブロックや明示的な引用は保護。
 
 ### Muse Glimmer 1.5（30B）実測ベンチマーク（Apple M5 Max）
@@ -47,7 +50,18 @@
 - **なぜここまで差がつくのか**: dense 30B Q4_K は 1 トークンずつの通常デコードだとメモリ帯域律速で ~31–32 tok/s（`30.74 ms/step`）に張り付きます。Splash/Splax の 16-row Metal tree 検証（`gguf_matrix_*_m16`）は重み読み込みを 16 候補で償却するため、5層 DFlash-2 ドラフト込みでも 1 サイクルのコスト増は **+25%**（`30.74 ms` → `38.41 ms`）に抑えつつ **3.1–7.1 tok/cycle** を受理します（Plain GGUF 比 **2.6–5.0×**、Meta 公式比 **1.5–3.3×**）。
 - **上流参考値**: [`incoai/splash` v1.9.0](https://github.com/incoai/splash/tree/1.9.0) では 32 コア M5 Max でコード生成 **142 tok/s** / Prefill **1,181 tok/s** を記録しています。
 
-#### 2. 実運用での速度・ツール呼出レスポンス（`INT4-Q4_K`）
+#### 2. KV キャッシュ形式 A/B 比較：`--kv-format int8` vs `--kv-format nvfp4`（M5 Max、`--max-context 128K`）
+
+| 指標 / ワークロード | `--kv-format int8` | `--kv-format nvfp4` | 差分 |
+| :--- | ---: | ---: | ---: |
+| KV ページサイズ（32 tok / 52 層） | 880 KiB | **480 KiB** | **-45.5%** |
+| 1M 文脈時の Global KV（13 層） | ~6.9 GiB | **~3.66 GiB** | **-47.0%** |
+| 短文 英語コード（173 in → 256 out、2回平均） | 175.6 tok/s（`6.2–7.1` tok/cycle） | **171.6 tok/s**（`6.4–6.7` tok/cycle） | -2.3% |
+| 36K 長文 Prefill（36,069 in） | 27.2 秒（`1,328` tok/s） | 30.3 秒（`1,191` tok/s） | -10.3% |
+| 36K 長文 Decode（128 out） | 62.5 tok/s（`2.6` tok/cycle） | **60.1 tok/s**（`2.6` tok/cycle） | -3.8% |
+| 69K Needle-in-a-Haystack（`69,349` in） | — | **100% 完全正答**（TTFT `65.4 秒`、Decode **97.6 tok/s**、`4.3` tok/cycle） | 検証済み |
+
+#### 3. 実運用での速度・ツール呼出レスポンス（`INT4-Q4_K`）
 
 | ワークロード | 実測結果 | 備考 |
 | :--- | :--- | :--- |
@@ -57,8 +71,9 @@
 
 ### 今後のロードマップ（Muse 1.5 長文・Apple Silicon 最適化）
 
-- **ハイブリッド KV キャッシュ**（Global 層 Q4 / Sliding-Window 層 BF16、Meta QAD 設計準拠）による長文 KV メモリの大幅圧縮
-- **Training-Free ブロック疎 Prefill**（64K 以上で任意 ON）および **Paged KV 疎 Decode** による 128K〜1M 域の高速化
+- [x] **ネイティブ 4-bit NVFP4 KV キャッシュ（`--kv-format nvfp4`）** *（`v2.1.0` で実装済み）*
+- [ ] **ハイブリッド KV キャッシュ**（Global 層 NVFP4 / Sliding-Window 層 BF16、Meta QAD 設計準拠）
+- [ ] **Training-Free ブロック疎 Prefill**（64K 以上で任意 ON）および **Paged KV 疎 Decode** による 128K〜1M 域の高速化
 
 ### ソースからのビルド
 
@@ -75,8 +90,8 @@ make
 ```bash
 splash serve meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K \
   --port 18778 --served-model-name muse15 \
-  --max-memory 22G --max-context 64K --max-concurrent-requests 2 \
-  --kv-format int8 --activations auto --idle-release 30m --persistent-cache
+  --max-memory 22G --max-context 128K --max-concurrent-requests 2 \
+  --kv-format nvfp4 --activations auto --idle-release 30m --persistent-cache
 ```
 
 ### ライセンス・帰属表記

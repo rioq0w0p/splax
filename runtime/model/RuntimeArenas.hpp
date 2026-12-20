@@ -126,7 +126,7 @@ struct RuntimeGeometry final {
     result.draft = draft;
     result.target = std::move(target);
     result.target.kvLayout = descriptor.targetKvLayout;
-    result.target.kvLayout.format = kvFormat;
+    result.target.kvLayout = result.target.kvLayout.withFormat(kvFormat);
     result.target.stateLayout = descriptor.stateLayout.target;
     result.target.stateLayout.format = stateFormat;
     result.target.ropeScaling = descriptor.ropeScaling;
