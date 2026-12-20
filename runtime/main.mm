@@ -257,6 +257,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.sparseGlobalPages = arguments.sparseGlobalPages;
   config.resources.qsaIndexerPath = arguments.qsaIndexerPath;
   config.resources.qsaMinContext = arguments.qsaMinContext;
+  config.resources.visionDynamic = arguments.visionDynamic;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;

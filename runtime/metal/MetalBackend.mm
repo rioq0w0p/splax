@@ -1665,7 +1665,8 @@ struct MetalBackend::Impl {
     // tables. The beside dispatches of `events`' host steps use no line of the
     // buffers the step's work writes (EventStep::beside); events are in
     // dispatch order (checkEvents).
-    PreparedCommand prepare(std::span<const ComputeDispatch> dispatches, std::span<const EventStep> events = {}) {
+    PreparedCommand prepare(std::span<const ComputeDispatch> dispatches, std::span<const EventStep> events = {},
+                            bool requireResident = true) {
         if (dispatches.empty()) {
             throw MetalBackendError("Metal command must contain a dispatch");
         }
@@ -1723,7 +1724,7 @@ struct MetalBackend::Impl {
                     throw MetalBackendError(
                         "compute dispatch buffer belongs to another backend");
                 }
-                if (!binding.buffer.impl_->allocation->buffer) {
+                if (requireResident && !binding.buffer.impl_->allocation->buffer) {
                     std::ostringstream message;
                     message << "compute dispatch '" << dispatch.pipelineName
                             << "' binds released memory at index "
@@ -1766,14 +1767,14 @@ struct MetalBackend::Impl {
                         if (buffer.impl_->allocation->accounting.get() != accounting.get()) {
                             throw MetalBackendError("compute dispatch buffer belongs to another backend");
                         }
-                        if (!buffer.impl_->allocation->buffer) {
+                        if (requireResident && !buffer.impl_->allocation->buffer) {
                             std::ostringstream message;
                             message << "compute dispatch '" << dispatch.pipelineName
                                     << "' reaches released memory at address " << entry;
                             throw MetalBackendError(message.str());
                         }
                         MetalAllocation *allocation = buffer.impl_->allocation.get();
-                        table.addresses.push_back(allocation->buffer.gpuAddress + buffer.impl_->offsetBytes);
+                        table.addresses.push_back(allocation->buffer ? allocation->buffer.gpuAddress + buffer.impl_->offsetBytes : 0);
                         if (std::ranges::find(table.allocations, allocation) == table.allocations.end())
                             table.allocations.push_back(allocation);
                         if (!allocation->reaches.empty()) table.reaching.push_back(buffer.impl_.get());
@@ -3001,7 +3002,7 @@ void MetalBackend::settleTail() { impl_->settleTail(); }
 void MetalBackend::preparePipelines(
     std::span<const ComputeDispatch> dispatches) {
     checkOperation();
-    static_cast<void>(impl_->prepare(dispatches));
+    static_cast<void>(impl_->prepare(dispatches, {}, /*requireResident=*/false));
 }
 
 void MetalBackend::beginServing() noexcept {

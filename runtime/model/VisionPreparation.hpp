@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -40,6 +41,9 @@ struct VisionLayout;
 }
 
 namespace splash::model {
+namespace gguf {
+struct Fill;
+}
 class GgufFile;
 class SafetensorsCheckpoint;
 class WeightFile;
@@ -201,6 +205,10 @@ void requireClipMetadata(const GgufFile &gguf, std::string_view typeKey, std::st
 // planes or BF16 values, with its shape, one line each: what its image's
 // record names (WeightFileRecord::formats).
 [[nodiscard]] std::string imageFormats(const Plan &plan);
+
+// Header and quantized tensor descriptor fills parsed while the image is
+// reserved without backing memory (--vision-dynamic).
+[[nodiscard]] std::shared_ptr<const std::vector<gguf::Fill>> plannedFills(const Plan &plan);
 
 // Writes every byte of a bound plan into destination, which is its size.
 void writeVision(std::span<uint8_t> destination, const Plan &plan);

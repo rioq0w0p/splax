@@ -91,6 +91,8 @@ public:
   // Ends the write of the last image it took back, then takes back the next
   // and starts writing it on a thread of its own.
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
+  // Synchronously restores and populates every released image (used by --vision-dynamic).
+  void restoreSync(const metal::AllocationAdmission &admit);
   [[nodiscard]] bool writing() const noexcept override;
   // The writes restore() starts from then on call `notifier` on their thread
   // as they end.

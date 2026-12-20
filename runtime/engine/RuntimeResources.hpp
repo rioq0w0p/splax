@@ -197,6 +197,8 @@ struct RuntimeResourcesConfig {
   // --qsa-indexer & --qsa-min-context: opt-in Muse Glimmer 1.5 QSA indexer.
   std::filesystem::path qsaIndexerPath;
   uint32_t qsaMinContext = 16384;
+  // --vision-dynamic: release vision weights while idle, restore during image encode.
+  bool visionDynamic = false;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.

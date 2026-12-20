@@ -122,6 +122,9 @@ struct NativeArguments final {
   // --qsa-min-context TOKENS: dynamic context threshold below which QSA global
   // layers bypass sparse attention and run dense (default 16384; 0 = always past budget).
   uint32_t qsaMinContext = 16384;
+  // --vision-dynamic on|off: keep vision weights released while idle and
+  // restore them on demand only during image encoding.
+  bool visionDynamic = false;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

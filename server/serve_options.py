@@ -882,6 +882,18 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--qsa-indexer"),
     ),
     ServeOption(
+        "--vision-dynamic",
+        "memory",
+        dict(
+            action="store_true",
+            default=False,
+            help="keep the vision tower unallocated while idle and restore "
+            "its weights on demand only while encoding images/video, freeing "
+            "vision unified memory for text requests and KV cache",
+        ),
+        engine=EngineArgument("--vision-dynamic", text=_spelled("on")),
+    ),
+    ServeOption(
         "--qsa-min-context",
         "memory",
         dict(

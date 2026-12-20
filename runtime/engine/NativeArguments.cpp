@@ -258,6 +258,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--qsa-min-context requires 0 or an integer up to " +
                          std::to_string(kv::kMaximumLogicalTokens));
       }
+    } else if (option == "--vision-dynamic") {
+      if (value != "on" && value != "off")
+        throw UsageError("--vision-dynamic requires on or off");
+      result.visionDynamic = value == "on";
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }

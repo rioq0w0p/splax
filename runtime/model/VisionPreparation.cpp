@@ -2,6 +2,7 @@
 #include "Bfloat16.hpp"
 #include "Checked.hpp"
 #include "model/GgufFile.hpp"
+#include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
@@ -433,6 +434,22 @@ std::string imageFormats(const Plan &plan) {
               (s.quantizedPlanes ? " " + std::string(kQuantFormats[s.planeFormat].name) + " " : std::string(" bf16 ")) +
               std::to_string(s.rows) + "x" + std::to_string(s.columns) + "\n";
   return result;
+}
+
+std::shared_ptr<const std::vector<gguf::Fill>> plannedFills(const Plan &plan) {
+  auto fills = std::make_shared<std::vector<gguf::Fill>>();
+  const auto header = weightFileHeader(kVisionMagic, plan.depth, 0);
+  fills->push_back({0, {header.begin(), header.end()}});
+  for (const auto &s : plan.sections) {
+    if (s.inputs.empty() || !s.quantizedPlanes) continue;
+    const GgufPlaneBytes planes = planeBytes(s);
+    const QuantFormat &f = kQuantFormats[s.planeFormat];
+    const GgufTensorDescriptor descriptor{f.ggml_type,   s.rows,        s.columns, f.plane0_bytes, f.plane1_bytes,
+                                          f.meta_bytes,  f.meta_groups, planes.plane0, 0,          planes.meta};
+    const auto bytes = descriptor.encode();
+    fills->push_back({s.offset, {bytes.begin(), bytes.end()}});
+  }
+  return fills;
 }
 
 void writeVision(std::span<uint8_t> destination, const Plan &plan) {

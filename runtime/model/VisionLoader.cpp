@@ -220,7 +220,7 @@ ImagePlan VisionLoader::image() const {
             vision::writeVision(bytes, planned->plan);
             planned->checkUnchanged();
           },
-          0, {}, vision::imageFormats(planned_->plan)};
+          0, vision::plannedFills(planned_->plan), vision::imageFormats(planned_->plan)};
 }
 
 void VisionLoader::check() const {

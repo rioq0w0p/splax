@@ -49,6 +49,8 @@ struct VisionTowerWeights final {
   ops::VisionWeights tensors;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
+  // Vision image size when loaded under --vision-dynamic (0 when statically resident).
+  uint64_t dynamicImageBytes = 0;
 };
 
 // The tower's image, written from its upstream source.

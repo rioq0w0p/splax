@@ -33,6 +33,8 @@
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/ModelSizing.hpp"
+#include "model/WeightImages.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
@@ -386,9 +388,11 @@ int main(int argc, char **argv) {
 
       Harness harness(backend, model);
       int failures = 0;
+      std::vector<std::vector<Command>> staticRuns;
       for (const std::vector<uint32_t> &commands :
            {std::vector<uint32_t>{kPromptRows}, std::vector<uint32_t>{kSplitRow, kPromptRows - kSplitRow}}) {
         const std::vector<Command> ran = harness.run(prompt, pixels, commands);
+        staticRuns.push_back(ran);
         uint32_t first = 0, misplaced = 0;
         double worst = 0.0, worstRaw = 1e9;
         for (size_t command = 0; command < commands.size(); ++command) {
@@ -418,6 +422,59 @@ int main(int argc, char **argv) {
                     "tower's own row %.3f, positions not their row's index %u: %s\n",
                     commands.size(), worst, worstRaw, misplaced, pass ? "passed" : "FAILED");
         failures += !pass;
+      }
+      // Dynamic vision residency (--vision-dynamic): 0 vision bytes at idle, restores on demand
+      // for image encoding, matches static vision bit-for-bit, and immediately frees back to 0.
+      {
+        const model::StreamableWeights staticSized = model::streamableWeights(root.path(), descriptor, {}, false);
+        const model::StreamableWeights dynSized = model::streamableWeights(root.path(), descriptor, {}, true);
+        const uint64_t beforeDynLoad = backend.memoryStats().allocatedBytes;
+        model::LoadedModel dynModel =
+            model::loadModel(backend, root.path(), descriptor, model::ModelLoadOptions{.visionDynamic = true});
+        const uint64_t afterDynLoad = backend.memoryStats().allocatedBytes;
+        require(dynModel.visionImages && dynModel.visionImages->released(),
+                "--vision-dynamic must keep vision weights released at idle");
+        require(dynModel.vision.actualAllocatedBytes == 0,
+                "--vision-dynamic must report 0 resident vision bytes at idle");
+        require(dynModel.vision.dynamicImageBytes == model.vision.actualAllocatedBytes &&
+                    dynModel.vision.dynamicImageBytes > 0,
+                "--vision-dynamic dynamicImageBytes mismatch");
+        require(dynSized.loadedBytes + dynModel.vision.dynamicImageBytes == staticSized.loadedBytes,
+                "streamableWeights with visionDynamic did not exclude vision tower bytes");
+        // Pipeline pre-compilation works while vision weights are released.
+        ops::ImageEncoder::preparePipelines(backend, dynModel.vision.tensors);
+        require(dynModel.visionImages->released(), "preparePipelines must not restore dynamic vision weights");
+
+        Harness dynHarness(backend, dynModel);
+        const std::array<std::vector<uint32_t>, 2> cmdSets{
+            std::vector<uint32_t>{kPromptRows}, std::vector<uint32_t>{kSplitRow, kPromptRows - kSplitRow}};
+        bool dynExact = true;
+        uint64_t afterRun0 = 0, afterRun1 = 0;
+        for (size_t idx = 0; idx < cmdSets.size(); ++idx) {
+          const std::vector<Command> dynRan = dynHarness.run(prompt, pixels, cmdSets[idx]);
+          require(dynModel.visionImages->released(),
+                  "--vision-dynamic must release vision weights immediately after image encode");
+          (idx == 0 ? afterRun0 : afterRun1) = backend.memoryStats().allocatedBytes;
+          require(dynRan.size() == staticRuns[idx].size(), "dynamic vision command count mismatch");
+          for (size_t c = 0; c < dynRan.size(); ++c) {
+            if (dynRan[c].captured != staticRuns[idx][c].captured ||
+                dynRan[c].positions != staticRuns[idx][c].positions)
+              dynExact = false;
+          }
+        }
+        const uint64_t dynAllocated = afterDynLoad - beforeDynLoad;
+        const uint64_t expectedDynAllocated =
+            dynModel.targetActualAllocatedBytes() + dynModel.draft.actualAllocatedBytes;
+        const bool zeroVisionAtIdle = dynAllocated == expectedDynAllocated;
+        const bool noLeak = afterRun1 == afterRun0;
+        const bool dynOk = dynExact && zeroVisionAtIdle && noLeak;
+        std::printf("vision-dynamic (%llu KiB freed at idle): bit-exact=%s, zero-vision-at-idle=%s, "
+                    "released-after-encode=%s, repeat-run-no-leak=%s: %s\n",
+                    static_cast<unsigned long long>(dynModel.vision.dynamicImageBytes / 1024),
+                    dynExact ? "yes" : "NO", zeroVisionAtIdle ? "yes" : "NO",
+                    dynModel.visionImages->released() ? "yes" : "NO", noLeak ? "yes" : "NO",
+                    dynOk ? "passed" : "FAILED");
+        failures += !dynOk;
       }
       std::printf(failures ? "muse-glimmer-image-rows: %d failures\n" : "muse-glimmer-image-rows: passed\n", failures);
       return failures ? 1 : 0;

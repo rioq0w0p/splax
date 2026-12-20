@@ -96,6 +96,37 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
   return !released_;
 }
 
+void WeightImages::restoreSync(const metal::AllocationAdmission &admit) {
+  if (!released_) return;
+  if (writing()) throw std::logic_error("weights restored while an image is being written");
+  static_cast<void>(endWrite());
+  size_t restored = 0;
+  try {
+    for (; restored < images_.size(); ++restored) {
+      Image &image = images_[restored];
+      const metal::AllocationResult admitted =
+          admit(image.buffer.sizeBytes(), [&] { backend_->restoreMemory(image.buffer); });
+      if (!admitted)
+        throw metal::MetalAllocationError("unable to restore " + image.component + ": " +
+                                              metal::allocationFailureName(admitted.failure),
+                                          admitted.failure);
+      try {
+        image.write(contentsOf(image.buffer), image.buffer);
+      } catch (...) {
+        backend_->releaseMemory(image.buffer);
+        throw;
+      }
+    }
+  } catch (...) {
+    while (restored) backend_->releaseMemory(images_[--restored].buffer);
+    released_ = true;
+    restored_ = 0;
+    throw;
+  }
+  restored_ = images_.size();
+  released_ = false;
+}
+
 std::vector<WeightImages::Contents> WeightImages::contents() const {
   std::vector<Contents> result;
   for (const Image &image : images_) {

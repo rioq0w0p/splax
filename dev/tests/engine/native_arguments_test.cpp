@@ -350,6 +350,12 @@ void testRefusals() {
   refuses({"auto", "auto", "--qsa-min-context", "16K"}, "--qsa-min-context requires 0 or an integer up to");
   refuses({"auto", "auto", "--qsa-indexer", "/tmp/indexer.safetensors", "--sparse-global-pages", "256"},
           "--qsa-indexer and --sparse-global-pages cannot be enabled together");
+  require(!parse(model, {"auto", "auto"}).visionDynamic, "default --vision-dynamic was not off");
+  require(parse(model, {"auto", "auto", "--vision-dynamic", "on"}).visionDynamic,
+          "--vision-dynamic on was not read");
+  require(!parse(model, {"auto", "auto", "--vision-dynamic", "off"}).visionDynamic,
+          "--vision-dynamic off was not read");
+  refuses({"auto", "auto", "--vision-dynamic", "yes"}, "--vision-dynamic requires on or off");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");

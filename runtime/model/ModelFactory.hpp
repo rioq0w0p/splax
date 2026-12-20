@@ -58,12 +58,16 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // Reserve vision weights unallocated at startup and restore only during image encoding (--vision-dynamic).
+  bool visionDynamic = false;
 };
 
 struct LoadedModel final {
   ModelDescriptor descriptor;
   // The memory of every image the weights below are views of.
   std::shared_ptr<WeightImages> images;
+  // Dynamic vision tower image (--vision-dynamic): reserved with 0 bytes at idle.
+  std::shared_ptr<WeightImages> visionImages;
   TargetWeights target;
   DFlashDraftWeights draft;
   VisionTowerWeights vision;

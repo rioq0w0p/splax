@@ -111,6 +111,30 @@ private:
   uint64_t weightReadBytes_ = 0;
 };
 
+// Restores dynamic vision tower weights (--vision-dynamic) before an image-encode
+// command and releases them as soon as that encode command completes (or on error).
+struct DynamicVisionLease final {
+  std::shared_ptr<WeightImages> images;
+  bool held = false;
+
+  DynamicVisionLease(std::shared_ptr<WeightImages> visionImages, const metal::AllocationAdmission &admit)
+      : images(std::move(visionImages)) {
+    if (images && images->released()) {
+      images->restoreSync(admit);
+      held = true;
+    }
+  }
+  DynamicVisionLease(const DynamicVisionLease &) = delete;
+  DynamicVisionLease &operator=(const DynamicVisionLease &) = delete;
+  void release() noexcept {
+    if (held && images && !images->released()) {
+      images->release();
+    }
+    held = false;
+  }
+  ~DynamicVisionLease() { release(); }
+};
+
 class DeferredMetalTicket final : public ModelBatchTicket {
 public:
   // Runs once the command has completed, and may add work of its own to its
@@ -1334,8 +1358,10 @@ struct Runtime::Impl {
       bytes += alignUp(pixelBytes(span)) + alignUp(embeddingBytes(span));
       encodePatches = std::max(encodePatches, span.gridHeight * span.gridWidth);
     }
-    return encodePatches ? bytes + ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
-                         : bytes;
+    return encodePatches
+               ? bytes + ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches) +
+                     (model.visionImages ? model.vision.dynamicImageBytes : 0)
+               : bytes;
   }
 
   // No image waits for its encode, so the vision arena can go.
@@ -4343,8 +4369,13 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
     return results;
   };
+  std::shared_ptr<DynamicVisionLease> visionLease;
+  if (!encodes.empty() && impl_->model.visionImages) {
+    visionLease = std::make_shared<DynamicVisionLease>(impl_->model.visionImages, impl_->states.admission());
+  }
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
-                       completion](const CommandTiming &) {
+                       completion, visionLease = std::move(visionLease)](const CommandTiming &) {
+    if (visionLease) visionLease->release();
     return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
                         : impl->backend.submitCommandAsync(graph->command(), completion);
   };
