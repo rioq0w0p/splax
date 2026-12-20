@@ -90,6 +90,11 @@ uint32_t columnSplits(const ColumnLaw &law, uint32_t n, uint32_t k, uint32_t bit
   while (splits < law.maximumSplits && grid * splits * bits < uint64_t{law.bits16PerCore} * cores &&
          k / (2 * splits) >= law.partitionInputs && (k / 32) % (2 * splits) == 0)
     splits *= 2;
+  if (law.deepTargetTilesPerCore && cores && k >= law.deepMinInputs && grid % (4 * uint64_t{cores}) != 0) {
+    while (splits < law.maximumSplits && grid * splits < uint64_t{law.deepTargetTilesPerCore} * cores &&
+           k / (2 * splits) >= law.deepPartitionInputs && (k / 32) % (2 * splits) == 0)
+      splits *= 2;
+  }
   return splits;
 }
 

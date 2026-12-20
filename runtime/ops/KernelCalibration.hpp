@@ -99,6 +99,13 @@ struct ColumnLaw final {
   uint32_t bits16PerCore;
   uint32_t partitionInputs;
   uint32_t maximumSplits;
+  // On large GPUs whose column grid leaves a partial wave tail
+  // (grid % (4 * cores) != 0) over a deep K (>= deepMinInputs), split K up to
+  // deepTargetTilesPerCore threadgroups a core (partitions >= deepPartitionInputs)
+  // so tail waves overlap DRAM fetches. 0 disables.
+  uint32_t deepTargetTilesPerCore = 0;
+  uint32_t deepPartitionInputs = 0;
+  uint32_t deepMinInputs = 0;
 };
 
 // The matrix tile's K splits and its rows (bf16 plans of more rows than the
@@ -702,6 +709,9 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   // grids that fill the cores, 10-36% (the 27B's gate/up in Q8_0 at 48 rows the
   // most). Of 256 to 3072 inputs they took 6% less on the mean of 40, 31% less to
   // 8% more, the less the fewer their inputs.
+  row.columnSplits.deepTargetTilesPerCore = 32;
+  row.columnSplits.deepPartitionInputs = 1536;
+  row.columnSplits.deepMinInputs = 6144;
   row.matrixSplits.rowsPerByte = 80;
   row.q4kWideFromTiles = kNever;
   return row;
