@@ -240,6 +240,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--sparse-global-pages") {
+      if (value == "0") {
+        result.sparseGlobalPages = 0;
+      } else if (!parsePositive(value, result.sparseGlobalPages) ||
+                 result.sparseGlobalPages < 128 || result.sparseGlobalPages > 4096) {
+        throw UsageError("--sparse-global-pages requires 0 or an integer in [128, 4096]");
+      }
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }

@@ -243,6 +243,16 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
   result.last_position = sequence.committed_tokens + (first + result.active - 1) / QueryHeadsPerKVHead;
   result.page_begin = splash_attention_first_page<Window>(result.first_position);
   result.page_end = splash_attention_pages(result.last_position + 1);
+  if constexpr (Window == 0) {
+    if (sequence.block_stride != 0) {
+      const uint seq_pages = splash_attention_pages(sequence.committed_tokens + rows.rows);
+      if (seq_pages > sequence.block_stride) {
+        const uint page_shift = seq_pages - sequence.block_stride;
+        result.page_begin = 0u;
+        result.page_end = result.page_end > page_shift ? result.page_end - page_shift : 0u;
+      }
+    }
+  }
   const uint passes = chunk.passes[s], pass_begin = chunk.pass * chunk.pass_pages;
   const uint pass_end = chunk.pass + 1 < passes ? pass_begin + chunk.pass_pages : result.page_end;
   if (chunk.pass >= passes || pass_begin >= result.page_end)
@@ -278,7 +288,7 @@ inline void splash_attention_chunk_split(
     device bfloat *hidden, constant SplashAttentionChunkParams &chunk, constant ulong *page_tables, uint s,
     SplashAttentionRows rows, uint kv_head, SplashChunkPart part, uint split,
     threadgroup SplashChunkScratch<HeadDim> &scratch, ushort lane, ushort simd_group,
-    threadgroup bfloat *nvfp4_stage, Sinks... sinks) {
+    threadgroup bfloat *nvfp4_stage, device const SplashKvPage *quest_pages, Sinks... sinks) {
   using Lanes = MatmulLaneQuads;
   constexpr ushort N = SplashKvPageTokens, M = SplashChunkRows, D = HeadDim;
   constexpr ushort Pages = SplashChunkScratch<HeadDim>::Pages;
@@ -390,7 +400,14 @@ inline void splash_attention_chunk_split(
   threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device : mem_flags::mem_threadgroup);
 
   auto query_rows = tensor(scored, extents<int, D, M>(), array<int, 2>{1, D});
-  device const SplashKvPage *page_table = splash_attention_page_table(page_tables, params, s);
+  device const SplashKvPage *raw_page_table = splash_attention_page_table(page_tables, params, s);
+  const bool quest_active = (Window == 0 && quest_pages != nullptr && sequence.block_stride != 0);
+  const uint quest_seq_pages = quest_active ? splash_attention_pages(sequence.committed_tokens + rows.rows) : 0u;
+  const bool use_quest = quest_active && quest_seq_pages > sequence.block_stride;
+  const uint page_shift = use_quest ? (quest_seq_pages - sequence.block_stride) : 0u;
+  device const SplashKvPage *page_table =
+      use_quest ? (quest_pages + (ulong(params.first_sequence + s) * KVHeads + kv_head) * sequence.block_list)
+                : raw_page_table;
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(params.kv, kv_head);
   const SplashAttentionWholePages whole = splash_attention_whole_pages<Window>(
       part.first_position, part.last_position - part.first_position + 1, false, 0);
@@ -473,7 +490,7 @@ inline void splash_attention_chunk_split(
       vec<bool, Run> result;
 #pragma unroll
       for (ushort i = 0; i < Run; ++i) {
-        const uint token = page * N + x + Stride * j + i;
+        const uint token = (page + page_shift) * N + x + Stride * j + i;
         result[i] = token - start <= last - start;
       }
       return result;
@@ -591,7 +608,9 @@ inline void splash_attention_chunk_split(
     return true;
   };
   // The first step sets every row's reference, which a later pass goes on from.
-  const uint plain_begin = max(whole.begin, page_begin), plain_end = min(whole.end, page_end);
+  const uint virtual_whole_begin = whole.begin > page_shift ? whole.begin - page_shift : 0u;
+  const uint virtual_whole_end = whole.end > page_shift ? whole.end - page_shift : 0u;
+  const uint plain_begin = max(virtual_whole_begin, page_begin), plain_end = min(virtual_whole_end, page_end);
   bool raise = !part.resumes;
   for (uint first = page_begin; first < page_end;) {
     const bool plain = !raise && first >= plain_begin && first + Pages <= plain_end;
@@ -660,7 +679,7 @@ inline void splash_attention_chunk_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, constant SplashAttentionChunkParams &chunk,
     constant ulong *page_tables, threadgroup SplashChunkScratch<HeadDim> &scratch, uint group, ushort lane,
-    ushort simd_group, threadgroup bfloat *nvfp4_stage, Sinks... sinks) {
+    ushort simd_group, threadgroup bfloat *nvfp4_stage, device const SplashKvPage *quest_pages, Sinks... sinks) {
   constant SplashAttentionParams &params = chunk.attention;
   const uint s = chunk.place_sequence[(group / KVHeads) >> chunk.entry_shift];
   constant SplashAttentionSequence &sequence = params.sequence[s];
@@ -675,7 +694,7 @@ inline void splash_attention_chunk_phase(
   splash_attention_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Window, Gated, CacheElement, Int8Queries,
                                GatesAfterQueries>(
       queries, partials, statistics, packed_qkv, hidden, chunk, page_tables, s, rows, kv_head, part, split, scratch,
-      lane, simd_group, nvfp4_stage, sinks...);
+      lane, simd_group, nvfp4_stage, quest_pages, sinks...);
 }
 
 // The reduce of sequence chunk.sequence of the dispatch, whose parts left

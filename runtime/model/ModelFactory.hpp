@@ -152,6 +152,9 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // Opt-in Quest QK block-sparse global attention page budget (--sparse-global-pages);
+  // 0 disables (dense attention).
+  uint32_t sparseGlobalPages = 0;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -239,7 +242,8 @@ struct StreamedParts final {
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
                      kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
-                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true);
+                     uint32_t lanes = ExecutionLimits::defaultLanes, bool shardedSelection = true,
+                     uint32_t sparseGlobalPages = 0);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
@@ -248,7 +252,8 @@ plannedRuntimeMemory(const LoadedModel &model,
                                                    const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                                    ops::GdnStateFormat stateFormat, StreamedParts parts,
                                                    uint32_t lanes = ExecutionLimits::defaultLanes,
-                                                   bool shardedSelection = true);
+                                                   bool shardedSelection = true,
+                                                   uint32_t sparseGlobalPages = 0);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

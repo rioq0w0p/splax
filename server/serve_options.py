@@ -228,6 +228,20 @@ def parse_sparse_kv_memory(value):
     return _memory_size(value, "1200M", ())
 
 
+def parse_sparse_global_pages(value):
+    """0 (disabled) or a page budget in [128, 4096] for opt-in Quest QK
+    block-sparse global attention."""
+    try:
+        pages = int(value)
+    except ValueError:
+        pages = -1
+    if pages != 0 and not 128 <= pages <= 4096:
+        raise argparse.ArgumentTypeError(
+            "must be 0 (disabled) or an integer from 128 to 4096 (e.g. 512 for 16K tokens)"
+        )
+    return pages
+
+
 def parse_cache_dir(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a directory")
@@ -816,6 +830,20 @@ SERVE_OPTIONS = (
             "memory",
         ),
         engine=EngineArgument("--kv-format"),
+    ),
+    ServeOption(
+        "--sparse-global-pages",
+        "memory",
+        dict(
+            type=parse_sparse_global_pages,
+            default=0,
+            metavar="PAGES",
+            help="opt-in training-free Quest QK block-sparse attention page "
+            "budget for Muse Glimmer 1.5's 13 Global NoPE layers (32 tokens/page; "
+            "e.g. 512 keeps 16K tokens per layer: 4 sink + top-K middle + 64 recent "
+            "pages); 0 disables and runs dense attention (default: 0)",
+        ),
+        engine=EngineArgument("--sparse-global-pages"),
     ),
     ServeOption(
         "--state-format",

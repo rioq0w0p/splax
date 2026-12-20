@@ -113,6 +113,9 @@ struct NativeArguments final {
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --sparse-global-pages PAGES: opt-in training-free Quest QK block-sparse
+  // page budget for Muse Glimmer 1.5's Global NoPE layers (0 = dense, else [128, 4096]).
+  uint32_t sparseGlobalPages = 0;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

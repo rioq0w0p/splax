@@ -125,6 +125,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and a target's own scratch hold, as its start chose them
   // (RuntimeResourcesConfig::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Opt-in training-free Quest QK block-sparse page budget for Global NoPE
+  // layers (--sparse-global-pages; 0 = exact dense).
+  uint32_t sparseGlobalPages = 0;
   // Whether a lane's history may pass the QSA selection's sharding threshold
   // in the context the runtime serves, where a decode step's scratch holds
   // the sharded passes': its start's plan decides it from that context
@@ -945,6 +948,7 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  ops::QuestBuffers questBuffers_{};
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

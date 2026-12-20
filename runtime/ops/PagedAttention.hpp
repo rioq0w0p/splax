@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
+#include "metal/abi/QuestSparse.h"
 #include "metal/abi/VerifyTree.h"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneTable.hpp"
@@ -131,7 +132,21 @@ struct AttentionVariant final {
   // full history); caps a sparse decode tile's split grid to the splits its
   // selected list can use instead of full committed history.
   uint32_t selectedBlocks = 0;
+  // Opt-in training-free Quest QK block-sparse page budget for Global NoPE
+  // layers (0: exact dense).
+  uint32_t questPages = 0;
   bool operator==(const AttentionVariant &) const = default;
+};
+
+struct QuestBuffers final {
+  metal::MetalBuffer cache;
+  metal::MetalBuffer scores;
+  metal::MetalBuffer selectedPages;
+  uint32_t scoreStride = 0;
+  uint32_t selectedStride = 0;
+  [[nodiscard]] explicit operator bool() const noexcept {
+    return static_cast<bool>(cache) && static_cast<bool>(scores) && static_cast<bool>(selectedPages);
+  }
 };
 
 // The block lists a sparse plan's tiles attend through (metal/abi/
@@ -295,6 +310,8 @@ public:
   [[nodiscard]] const std::string &splitPipeline(bool located = false) const noexcept {
     return located ? locatedSplitPipeline_ : splitPipeline_;
   }
+  [[nodiscard]] const std::string &questSplitPipeline() const noexcept { return questSplitPipeline_; }
+  [[nodiscard]] uint32_t questPages() const noexcept { return questPages_; }
   [[nodiscard]] const std::string &reducePipeline() const noexcept { return reducePipeline_; }
   [[nodiscard]] metal::DispatchSize splitGroups(const Dispatch &dispatch) const noexcept;
   [[nodiscard]] metal::DispatchSize reduceGroups(const Dispatch &dispatch) const noexcept;
@@ -332,7 +349,9 @@ private:
   std::optional<SplashAttentionStepParams> stepSplits_;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
+  std::string questSplitPipeline_;
   std::string reducePipeline_;
+  uint32_t questPages_ = 0;
   uint32_t passPages_ = 0;
   bool lastRows_ = false;
 };
@@ -457,12 +476,17 @@ public:
   // tree, each sequence is a decode lane's block of at most 32 rows whose rows
   // attend their paths (SplashAttentionParams::trees). An output of each
   // sequence's last row takes the plan of its last tiles (lastTiles).
+  static bool addQuestSelect(metal::CommandGraph &graph, const QuestBuffers &quest, uint32_t layerSlot,
+                             SplashKvLayer layer, metal::MetalBuffer queries, const LaneTable &pageTables,
+                             std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
+                             kv::Layout layout, uint32_t budget, bool isPrefill);
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,
                                     std::span<const kv::ChunkedPrefillParams> sequences, const LaneTable &pageTables,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
+                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {},
+                                    metal::MetalBuffer questSelectedPages = {}, uint32_t questSelectedStride = 0);
   // One dispatch of the block lists of up to a batch of sequences of a
   // command's rows (`rows`, whose tree it does not read), whose block masks
   // are rows of `mask`, one a packed row, `maskWords` words each

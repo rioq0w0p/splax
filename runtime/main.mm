@@ -161,6 +161,7 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
+      " [--sparse-global-pages PAGES]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -253,6 +254,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
+  config.resources.sparseGlobalPages = arguments.sparseGlobalPages;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;

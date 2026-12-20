@@ -48,6 +48,9 @@ public:
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+  [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
+  void writeScratchConstants() override;
 
 private:
   // The shared prefill's layer loop runs the family's

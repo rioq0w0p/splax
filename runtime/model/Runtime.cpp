@@ -831,7 +831,7 @@ struct Runtime::Impl {
         model(value.model),
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
                                        StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes,
-                                       value.shardedSelection)),
+                                       value.shardedSelection, value.sparseGlobalPages)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -5433,10 +5433,10 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection) {
+                                     bool shardedSelection, uint32_t sparseGlobalPages) {
   requireCompatibleModel(model);
   const auto geometry = [&](bool sharded) {
-    return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
+    return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded, sparseGlobalPages);
   };
   return memoryPlanOf(model.descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }
@@ -5444,9 +5444,10 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
                                      ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
-                                     bool shardedSelection) {
+                                     bool shardedSelection, uint32_t sparseGlobalPages) {
   const auto geometry = [&](bool sharded) {
-    return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded);
+    return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded,
+                                 sparseGlobalPages);
   };
   return memoryPlanOf(descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }

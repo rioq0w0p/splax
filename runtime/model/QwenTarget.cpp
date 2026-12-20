@@ -233,9 +233,10 @@ void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
   const ops::StepKind kind = step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill;
-  step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                              geometry_.kvLayout, workspace, kind,
-                                              {.selectedBlocks = geometry_.indexerTopBlocks}));
+  step.attention.emplace(operators_.attention(
+      step.attentionSequences(), geometry_.attentionQueryHeads, geometry_.kvLayout, workspace, kind,
+      {.selectedBlocks = geometry_.indexerTopBlocks,
+       .questPages = questBuffers_ ? geometry_.sparseGlobalPages : 0u}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, kind,
@@ -422,6 +423,13 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   // row is written row `index`.
   const bool lastRows = !step.readRows.empty();
   const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
+  bool questActive = false;
+  if (!variant.windowTokens && !variant.rotated && questBuffers_ &&
+      geometry_.sparseGlobalPages >= SPLASH_QUEST_MIN_BUDGET) {
+    questActive = ops::PagedAttention::addQuestSelect(
+        step.graph, questBuffers_, geometry_.kvLayout.slot(layer), step.kvLayers[layer], b.fullQueries, historyTables,
+        sequences, rows, geometry_.kvLayout, geometry_.sparseGlobalPages, !step.decode);
+  }
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
@@ -430,7 +438,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       b.attentionStatistics, sequences, historyTables, histories, rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+      mixer.sinks, questActive ? questBuffers_.selectedPages : metal::MetalBuffer{},
+      questActive ? questBuffers_.selectedStride : 0u);
   // A projection that adds its residual adds the read rows' own, gathered
   // into the normalized rows the input projection has read; a layer whose
   // output takes its residual later gathers them then (addReadResidual).

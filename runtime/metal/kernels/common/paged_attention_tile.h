@@ -393,7 +393,8 @@ inline void splash_paged_attention_tile(
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
-    SplashAttentionTree tree, uint thread_index, threadgroup bfloat *nvfp4_stage = nullptr) {
+    SplashAttentionTree tree, uint thread_index, threadgroup bfloat *nvfp4_stage = nullptr,
+    device const SplashKvPage *quest_pages = nullptr, uint quest_budget = 0, uint quest_seq_pages = 0) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr bool IsNvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
   static_assert(splash_kv_element_per_dimension<CacheElement>() || IsNvfp4,
@@ -404,6 +405,10 @@ inline void splash_paged_attention_tile(
   const bool in_tree = tree.rows != nullptr;
   uint visible_tokens = committed_tokens + active_rows;
   uint pages = splash_attention_pages(visible_tokens);
+  const bool quest_active = (Window == 0 && quest_pages != nullptr && quest_budget != 0 && quest_seq_pages > quest_budget);
+  const uint page_shift = quest_active ? (quest_seq_pages - quest_budget) : 0u;
+  if (quest_active)
+    pages = pages > page_shift ? pages - page_shift : 0u;
   uint first_page = 0;
   if constexpr (Window != 0)
     first_page = splash_attention_first_page<Window>(
@@ -510,10 +515,12 @@ inline void splash_paged_attention_tile(
       target[3] = high1;
     }
   };
+  device const SplashKvPage *active_table = quest_active ? quest_pages : page_table;
   for (uint page = page_begin; page < page_end; ++page) {
     const SplashKvPageTensors<CacheElement> tensors =
-        addressing.page(page_table[page]);
-    uint token_start = page * N;
+        addressing.page(active_table[page]);
+    const uint real_page = page + page_shift;
+    uint token_start = real_page * N;
     device const float *key_scales = nullptr;
     device const float *value_scales = nullptr;
     if constexpr (Quantized) {
@@ -537,7 +544,7 @@ inline void splash_paged_attention_tile(
     if (thread_index == 0)
       atomic_store_explicit(rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (page >= whole.begin && page < whole.end)
+    if (real_page >= whole.begin && real_page < whole.end)
       splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false>(
           page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
           reinterpret_cast<device const float4 *>(key_scales),
@@ -677,7 +684,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Parts, uint HeadDim,
 inline bfloat splash_attention_reduce_row(
     device const float *partials, device const float *statistics, SplashAttentionTile whole, uint slot_stride,
     bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float2 *weights,
-    threadgroup float *group_values, GroupSinks... group_sinks) {
+    threadgroup float *group_values, uint quest_budget, uint quest_seq_pages, GroupSinks... group_sinks) {
   constexpr uint PartRows = RowsPerTile / Parts;
   constexpr uint PartM = PartRows * QueryHeadsPerKVHead;
   const SplashAttentionTile tile =
@@ -688,6 +695,10 @@ inline bfloat splash_attention_reduce_row(
   uint pages = splash_attention_pages(tile.first_position + tile.active_rows);
   if constexpr (Window != 0)
     pages -= splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, tile.first_position));
+  else if (quest_budget != 0 && quest_seq_pages > quest_budget) {
+    const uint page_shift = quest_seq_pages - quest_budget;
+    pages = pages > page_shift ? pages - page_shift : 0u;
+  }
   const uint per_split = splash_attention_pages_per_split(pages, tile.splits);
   const uint written = (pages + per_split - 1) / per_split;
   return splash_attention_combine_splits<QueryHeadsPerKVHead, PartRows, HeadDim>(

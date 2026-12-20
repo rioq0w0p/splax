@@ -188,13 +188,16 @@ struct MuseGlimmerWeights final : QwenTargetWeightsBase {
 [[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const MuseGlimmerLayerWeights &layer) noexcept;
 [[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const MuseGlimmerLayerWeights &layer) noexcept;
 
-// The family's target (model/MuseGlimmerTarget.hpp); it keeps no step scratch
-// of its own.
+// The family's target (model/MuseGlimmerTarget.hpp), and its opt-in Quest
+// block-sparse global attention scratch when --sparse-global-pages is set.
 [[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const MuseGlimmerWeights &weights,
                                                          const QwenTargetGeometry &geometry,
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,
                                                          uint32_t prefillChunks);
+[[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const MuseGlimmerLayout &layout,
+                                                            const QwenTargetGeometry &geometry,
+                                                            uint32_t prefillChunks, uint64_t tableRowBytes);
 // It has no table to stream.
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const MuseGlimmerLayout &layout);
 

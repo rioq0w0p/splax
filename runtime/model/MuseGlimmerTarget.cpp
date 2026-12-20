@@ -3,12 +3,44 @@
 #include "ops/AneFfn.hpp"
 #include "ops/Normalization.hpp"
 
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace splash::model {
+
+namespace {
+
+struct QuestAllocationSizes final {
+  uint64_t cacheBytes = 0;
+  uint64_t scoresBytes = 0;
+  uint64_t selectedBytes = 0;
+  uint32_t scoreStride = 0;
+  uint32_t selectedStride = 0;
+};
+
+QuestAllocationSizes questAllocationSizes(const QwenTargetGeometry &geometry) noexcept {
+  if (geometry.sparseGlobalPages < SPLASH_QUEST_MIN_BUDGET) return {};
+  QuestAllocationSizes s;
+  const uint64_t globalLayers = geometry.kvLayout.pageSlots();
+  s.scoreStride = kv::kMaximumPhysicalTokens / kv::kPageTokens;
+  s.selectedStride = geometry.sparseGlobalPages;
+  s.cacheBytes = globalLayers * SPLASH_QUEST_CACHE_SLOTS * sizeof(SplashQuestPageSlot);
+  s.scoresBytes = uint64_t{geometry.lanes} * SPLASH_QUEST_KV_HEADS * s.scoreStride * sizeof(float);
+  s.selectedBytes = uint64_t{geometry.lanes} * SPLASH_QUEST_KV_HEADS * s.selectedStride * sizeof(SplashKvPage);
+  return s;
+}
+
+} // namespace
+
+QwenTargetScratchBytes qwenTargetScratchBytes(const MuseGlimmerLayout &, const QwenTargetGeometry &geometry,
+                                              uint32_t, uint64_t) {
+  const QuestAllocationSizes s = questAllocationSizes(geometry);
+  if (!s.cacheBytes) return {};
+  return {.decode = s.cacheBytes + s.scoresBytes + s.selectedBytes};
+}
 
 MuseGlimmerTarget::MuseGlimmerTarget(const MuseGlimmerWeights &weights, const QwenTargetGeometry &geometry,
                                      metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
@@ -21,6 +53,33 @@ MuseGlimmerTarget::MuseGlimmerTarget(const MuseGlimmerWeights &weights, const Qw
   // Its layers' outputs, which their loop captures, and its stored token
   // rows (addDraftEmbedding).
   requireDraftRows(false, false);
+  if (const QuestAllocationSizes s = questAllocationSizes(geometry_); s.cacheBytes) {
+    questBuffers_.scoreStride = s.scoreStride;
+    questBuffers_.selectedStride = s.selectedStride;
+    questBuffers_.cache =
+        backend_.allocateBuffer(s.cacheBytes, metal::BufferStorage::Shared, "quest-summary-cache");
+    questBuffers_.scores =
+        backend_.allocateBuffer(s.scoresBytes, metal::BufferStorage::Private, "quest-page-scores");
+    questBuffers_.selectedPages =
+        backend_.allocateBuffer(s.selectedBytes, metal::BufferStorage::Private, "quest-selected-pages");
+    writeScratchConstants();
+  }
+}
+
+QwenTargetScratchBytes MuseGlimmerTarget::allocatedScratchBytes() const noexcept {
+  if (!questBuffers_) return {};
+  return {.decode = questBuffers_.cache.sizeBytes() + questBuffers_.scores.sizeBytes() +
+                    questBuffers_.selectedPages.sizeBytes()};
+}
+
+std::vector<metal::MetalBuffer> MuseGlimmerTarget::scratchBuffers() const {
+  if (!questBuffers_) return {};
+  return {questBuffers_.cache, questBuffers_.scores, questBuffers_.selectedPages};
+}
+
+void MuseGlimmerTarget::writeScratchConstants() {
+  if (questBuffers_.cache && questBuffers_.cache.contents())
+    std::memset(questBuffers_.cache.contents(), 0, questBuffers_.cache.sizeBytes());
 }
 
 std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGraph &graph,

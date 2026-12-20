@@ -375,6 +375,13 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   // The pages of each split of the longest tile at the splits its sequence
   // takes alone, whatever its step's lanes take on the device: no step's lanes
   // move their queries to INT8 (int8Queries below).
+  const auto questTailPages = [&](const kv::ChunkedPrefillParams &chunk) -> uint64_t {
+    const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
+    const uint64_t totalPages = (visible + kv::kPageTokens - 1) / kv::kPageTokens;
+    const uint64_t chunkPages = step == StepKind::Prefill ? (totalPages - chunk.committed_tokens / kv::kPageTokens) : 0;
+    return chunkPages + SPLASH_QUEST_RECENT_PAGES;
+  };
+  const bool questEnabled = !sparse && !variant.windowTokens && variant.questPages >= SPLASH_QUEST_MIN_BUDGET;
   uint64_t splitReads = 0;
   std::array<uint64_t, SPLASH_MAXIMUM_BATCH_WIDTH> sequencePages{};
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
@@ -388,7 +395,10 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // stride (kv::attentionListStride); otherwise by its history, which caps
     // how far a long list spreads.
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
-    const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
+    uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
+    if (questEnabled && pages > variant.questPages &&
+        variant.questPages > SPLASH_QUEST_SINK_PAGES + questTailPages(chunk))
+      pages = variant.questPages;
     uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
     if (sparse && tiles == 1 && variant.selectedBlocks) {
       const uint64_t blocks = listBlocks(visible, chunk.chunk_tokens, variant.selectedBlocks);
@@ -457,6 +467,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   plan.splitPipeline_ = kernelName((int8Queries ? "q8q" : kernelFormat(layout)) +
                                        (sparse ? "_sparse" : inParts ? "" : "_split") + (inParts ? "_chunk" : ""),
                                    suffix);
+  if (questEnabled) {
+    plan.questPages_ = variant.questPages;
+    plan.questSplitPipeline_ =
+        kernelName(kernelFormat(layout) + (inParts ? "_chunk" : "_split"), suffix + "_quest");
+  }
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
@@ -615,13 +630,84 @@ void PagedAttention::addStepSplits(metal::CommandGraph &graph, const AttentionPl
             {SPLASH_ATTENTION_MAXIMUM_SPLITS, 1, 1});
 }
 
+bool PagedAttention::addQuestSelect(metal::CommandGraph &graph, const QuestBuffers &quest, uint32_t layerSlot,
+                                    SplashKvLayer layer, metal::MetalBuffer queries, const LaneTable &pageTables,
+                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
+                                    kv::Layout layout, uint32_t budget, bool isPrefill) {
+  if (!quest || budget < SPLASH_QUEST_MIN_BUDGET || sequences.empty())
+    return false;
+  const CommandRows command = commandRows(sequences, layout);
+  const std::string fmt = kernelFormat(layout);
+
+  // 1. Summarize any newly completed 32-token pages into the 4-way GPU cache.
+  SplashQuestBuildParams buildParams{.sequences = static_cast<uint32_t>(sequences.size()),
+                                     .layer_slot = layerSlot,
+                                     .kv = layer,
+                                     .sequence = {}};
+  uint32_t maxBuildPages = 0;
+  for (size_t s = 0; s < sequences.size(); ++s) {
+    const kv::ChunkedPrefillParams &seq = sequences[s];
+    const uint32_t committedPages = seq.committed_tokens / kv::kPageTokens;
+    const uint32_t endFullPages = (seq.committed_tokens + seq.chunk_tokens) / kv::kPageTokens;
+    const uint32_t beginPage = isPrefill ? committedPages : (committedPages > 0 ? committedPages - 1 : 0);
+    buildParams.sequence[s] = {.page_begin = beginPage, .page_end = endFullPages};
+    if (endFullPages > beginPage)
+      maxBuildPages = std::max(maxBuildPages, endFullPages - beginPage);
+  }
+  if (maxBuildPages > 0) {
+    graph.add("quest_build_summary_" + fmt + "_kv2_d128", {quest.cache}, buildParams,
+              {maxBuildPages, 1, sequences.size()}, {256, 1, 1});
+    graph.addresses(pageTables);
+  }
+
+  // 2. Score & select Top-K middle pages if any sequence exceeds the budget.
+  SplashQuestSelectParams selectParams{.sequences = static_cast<uint32_t>(sequences.size()),
+                                       .rows = rows.rows,
+                                       .layer_slot = layerSlot,
+                                       .score_stride = quest.scoreStride,
+                                       .selected_stride = quest.selectedStride,
+                                       .is_prefill = isPrefill ? 1u : 0u,
+                                       .kv = layer,
+                                       .sequence = {}};
+  uint32_t maxMidPages = 0;
+  bool anyActive = false;
+  for (size_t s = 0; s < sequences.size(); ++s) {
+    const kv::ChunkedPrefillParams &seq = sequences[s];
+    const uint32_t totalPages = (seq.committed_tokens + seq.chunk_tokens + kv::kPageTokens - 1) / kv::kPageTokens;
+    const uint32_t chunkPages = isPrefill ? (totalPages - seq.committed_tokens / kv::kPageTokens) : 0u;
+    const uint32_t tailPages = chunkPages + SPLASH_QUEST_RECENT_PAGES;
+    const bool active = totalPages > budget && budget > SPLASH_QUEST_SINK_PAGES + tailPages;
+    selectParams.sequence[s] = {.committed_tokens = seq.committed_tokens,
+                                .row_bound = seq.chunk_tokens,
+                                .stage_row = sequenceRows(seq, command, static_cast<uint32_t>(s), 0).stage_row,
+                                .chunk_stride = seq.chunk_stride,
+                                .budget = active ? budget : 0u,
+                                .tail_pages = tailPages};
+    if (active) {
+      anyActive = true;
+      maxMidPages = std::max(maxMidPages, totalPages - tailPages - SPLASH_QUEST_SINK_PAGES);
+    }
+  }
+  if (!anyActive)
+    return false;
+  graph.add("quest_score_pages_" + fmt + "_kv2_g16_d128",
+            {std::move(queries), rows.layout, quest.cache, quest.scores}, selectParams,
+            {(maxMidPages + 3u) / 4u, SPLASH_QUEST_KV_HEADS, sequences.size()}, {128, 1, 1});
+  graph.addresses(pageTables);
+  graph.add("quest_select_topk_kv2", {quest.scores, rows.layout, quest.selectedPages}, selectParams,
+            {1, SPLASH_QUEST_KV_HEADS, sequences.size()}, {256, 1, 1});
+  graph.addresses(pageTables);
+  return true;
+}
+
 PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                            metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                            const metal::MetalBuffer &statistics,
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            const LaneTable &pageTables, std::span<const AttentionHistory> histories,
                                            const AttentionRows &rows, const AttentionOutputRows &output,
-                                           metal::MetalBuffer sinks) {
+                                           metal::MetalBuffer sinks, metal::MetalBuffer questSelectedPages,
+                                           uint32_t questSelectedStride) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -692,6 +778,14 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     return blocks;
   };
+  const bool useQuest = !plan.sparse && static_cast<bool>(questSelectedPages) && plan.questPages() >= SPLASH_QUEST_MIN_BUDGET;
+  const auto questSeqActive = [&](const kv::ChunkedPrefillParams &seq, bool isPrefill) {
+    if (!useQuest) return false;
+    const uint32_t totalPages = (seq.committed_tokens + seq.chunk_tokens + kv::kPageTokens - 1) / kv::kPageTokens;
+    const uint32_t chunkPages = isPrefill ? (totalPages - seq.committed_tokens / kv::kPageTokens) : 0u;
+    const uint32_t tailPages = chunkPages + SPLASH_QUEST_RECENT_PAGES;
+    return totalPages > plan.questPages() && plan.questPages() > SPLASH_QUEST_SINK_PAGES + tailPages;
+  };
   // A dispatch's sequences read one layer, which SplashAttentionParams::kv
   // places in their pages' extents: where a planned dispatch's sequences read
   // two placements (a spilled history staged apart from the pool), each run of
@@ -722,6 +816,10 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       entry.first_slot = slot;
       entry.block_stride = history.blocks.stride;
       entry.block_list = history.blocks.stride ? history.blocks.list + sequence.firstTile * SPLASH_SPARSE_PARTS : 0;
+      if (questSeqActive(sequences[s], false)) {
+        entry.block_stride = plan.questPages();
+        entry.block_list = questSelectedStride;
+      }
       const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
       placeTiles(params, d, tile, tiles);
       tile += tiles;
@@ -730,6 +828,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
     metal::BufferList split{queries, partials, statistics, rows.tree ? rows.tree : partials, rows.layout};
+    if (useQuest) split.push_back(questSelectedPages);
     metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
     if (plan.sparse) {
       // Without lists, or without tree rows for the row masks, a sparse
@@ -743,7 +842,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    const std::string splitPipeline = plan.splitPipeline(static_cast<bool>(blocks.locations));
+    const std::string splitPipeline = useQuest ? plan.questSplitPipeline()
+                                               : plan.splitPipeline(static_cast<bool>(blocks.locations));
     const metal::DispatchSize threads{metal::CommandGraph::kDefaultThreads, 1, 1};
     if (plan.stepSplits()) {
       // The device's list, and its grid.
@@ -802,6 +902,10 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       entry.first_slot = slot;
       entry.block_stride = histories[s].blocks.stride;
       entry.block_list = histories[s].blocks.stride ? histories[s].blocks.list : 0;
+      if (questSeqActive(sequences[s], true)) {
+        entry.block_stride = plan.questPages();
+        entry.block_list = questSelectedStride;
+      }
       const uint32_t step = 1U << params.entry_shift, end = (place + share.tiles + step - 1) / step * step;
       placeParts(params, d, place, end);
       place = end;
@@ -810,6 +914,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       params.passes[d] = static_cast<uint8_t>(planned[s].passes);
     }
     metal::BufferList split{queries, partials, statistics, gates, output.hidden, rows.layout};
+    if (useQuest) split.push_back(questSelectedPages);
     metal::BufferList reduce{partials, statistics, gates, output.hidden, rows.layout};
     if (plan.sparse) {
       const metal::MetalBuffer &counts = blocks.stride ? blocks.counts : partials;
@@ -821,7 +926,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(sinks);
     }
     for (; params.pass < passes; ++params.pass) {
-      graph.add(std::string(plan.splitPipeline()), split, params, plan.splitGroups(dispatch), headThreads(plan.layout));
+      graph.add(std::string(useQuest ? plan.questSplitPipeline() : plan.splitPipeline()), split, params,
+                plan.splitGroups(dispatch), headThreads(plan.layout));
       graph.addresses(pageTables);
     }
     params.pass = 0;

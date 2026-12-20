@@ -88,20 +88,20 @@ struct RuntimeGeometry final {
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true) {
+                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
                            model.target),
-                kvFormat, stateFormat, parts, lanes, shardedSelection);
+                kvFormat, stateFormat, parts, lanes, shardedSelection, sparseGlobalPages);
   }
   // The same with a cached state's form as `states`, a runtime's state
   // storage's, holds it (GdnStateLayout::cachedCodes).
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             const GdnStateLayout &states, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true) {
-    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection);
+                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0) {
+    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection, sparseGlobalPages);
     result.target.stateLayout.cachedCodes = states.cachedCodes;
     return result;
   }
@@ -115,7 +115,7 @@ struct RuntimeGeometry final {
                                             QwenTargetGeometry target, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
-                                            bool shardedSelection = true) {
+                                            bool shardedSelection = true, uint32_t sparseGlobalPages = 0) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
     if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
@@ -123,6 +123,7 @@ struct RuntimeGeometry final {
     RuntimeGeometry result;
     target.lanes = lanes;
     target.shardedSelection = shardedSelection;
+    target.sparseGlobalPages = sparseGlobalPages;
     result.draft = draft;
     result.target = std::move(target);
     result.target.kvLayout = descriptor.targetKvLayout;
