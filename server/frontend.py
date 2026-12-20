@@ -770,7 +770,18 @@ class Frontend:
             remaining_request_time(deadline)
             return tokens
 
-    def score_job(self, prompt_tokens, slot_ids, deadline, priority, cache_salt):
+    def score_job(
+        self,
+        prompt_tokens,
+        slot_ids,
+        deadline,
+        priority,
+        cache_salt,
+        *,
+        image_spans=(),
+        pixel_provider=None,
+        image_source_bytes=0,
+    ):
         """A job that reads the logits of `slot_ids` where the prompt ends and
         generates nothing: what a scoring API submits."""
         return Job(
@@ -784,6 +795,9 @@ class Frontend:
             score_tokens=tuple(slot_ids),
             public_id=secrets.token_hex(16),
             cache_salt=cache_salt,
+            image_spans=image_spans,
+            pixel_provider=pixel_provider,
+            image_source_bytes=image_source_bytes,
         )
 
     def apply_template(self, body, *, deadline):
