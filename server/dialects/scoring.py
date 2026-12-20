@@ -40,6 +40,7 @@ import string
 import weakref
 from array import array
 from dataclasses import dataclass
+from functools import partial
 
 from .. import request_fields
 from ..chat_templates import render_chat_template, template_options
@@ -621,6 +622,28 @@ def _encode_score_prompt(app, messages, labels, admit, checkpoint, what):
         raise APIError(400, f"{what} prompt could not be rendered") from error
 
 
+def _extract_judgment_image_urls(raw_images):
+    if raw_images is None:
+        return []
+    if not isinstance(raw_images, list) or not raw_images:
+        raise APIError(400, "images must be a non-empty list of data URLs")
+    urls = []
+    for item in raw_images:
+        if isinstance(item, str) and item:
+            urls.append(item)
+        elif isinstance(item, dict):
+            url = item.get("url")
+            if url is None and isinstance(item.get("image_url"), dict):
+                url = item["image_url"].get("url")
+            if isinstance(url, str) and url:
+                urls.append(url)
+            else:
+                raise APIError(400, "each image must be a data URL string or {url}")
+        else:
+            raise APIError(400, "each image must be a data URL string or {url}")
+    return urls
+
+
 def prepare_judgment(app, body, *, deadline, disconnected):
     """A judgment's score job, and the digest of its rendered prompt."""
     unknown = sorted(
@@ -630,6 +653,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
             "state",
             "question",
             "options",
+            "images",
             "model",
             "timeout",
             "priority",
@@ -643,10 +667,26 @@ def prepare_judgment(app, body, *, deadline, disconnected):
         validate_row(body)
     except ValueError as error:
         raise APIError(400, str(error)) from error
+    image_urls = _extract_judgment_image_urls(body.get("images"))
+    if image_urls and not app.vision:
+        raise APIError(400, "this model does not accept images")
     priority = request_fields.priority(body)
     cache_salt = request_fields.cache_salt(body)
     checkpoint = _preparation_checkpoint(deadline, disconnected)
     with app.preparation(deadline):
+        messages = judgment_messages(body)
+        if image_urls:
+            user_text = messages[1]["content"]
+            messages[1] = {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": u}} for u in image_urls]
+                + [{"type": "text", "text": user_text}],
+            }
+        prepared_images = (
+            app._prepare_images(messages, deadline, check_context=True)
+            if image_urls
+            else []
+        )
 
         def admit(prompt_tokens):
             checkpoint()
@@ -655,14 +695,39 @@ def prepare_judgment(app, body, *, deadline, disconnected):
 
         tokens, slots, prompt = _encode_score_prompt(
             app,
-            judgment_messages(body),
+            messages,
             LETTERS[: len(body["options"])],
             admit,
             checkpoint,
             "judgment",
         )
+        image_spans = ()
+        pixel_provider = None
+        image_source_bytes = 0
+        if prepared_images:
+            pad_id = app.tokenizer.convert_tokens_to_ids(app.chat_format.image_pad)
+            positions = [i for i, tok in enumerate(tokens) if tok == pad_id]
+            if len(positions) != len(prepared_images):
+                raise APIError(
+                    400,
+                    f"expected {len(prepared_images)} image placeholders in judgment prompt, got {len(positions)}",
+                )
+            tokens, image_spans, sources = app._expand_image_pads(
+                tokens, prepared_images, positions
+            )
+            pixel_provider = partial(app._span_pixels, image_urls, None, sources)
+            image_source_bytes = sum(map(len, image_urls))
         checkpoint()
-        job = app.score_job(tokens, slots, deadline, priority, cache_salt)
+        job = app.score_job(
+            tokens,
+            slots,
+            deadline,
+            priority,
+            cache_salt,
+            image_spans=image_spans,
+            pixel_provider=pixel_provider,
+            image_source_bytes=image_source_bytes,
+        )
     return job, digest(prompt)
 
 
