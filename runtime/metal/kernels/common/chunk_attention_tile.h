@@ -400,7 +400,8 @@ inline void splash_attention_chunk_split(
   // every row, and raises nothing. With every step the general one a chunk took
   // 1.4% longer on average on a 16-core M5 Pro (1 to 2,048 rows of the 35B's
   // shape), at most 4%.
-  const auto expand_nvfp4_chunk_page = [&](device const uchar *codes, device const uchar *scales) __attribute__((always_inline)) {
+  const auto expand_nvfp4_chunk_page = [&](device const uchar *codes, device const uchar *scales,
+                                           threadgroup bfloat *dst) __attribute__((always_inline)) {
     constexpr uint ScaleBlock = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
     constexpr uint RowPairs = D / (2 * ScaleBlock);
     constexpr uint TokenData = D / 2;
@@ -416,7 +417,7 @@ inline void splash_attention_chunk_split(
       uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
       splash_nvfp4_expand(packed.xy, scale_pair & 0xFFu, low0, high0);
       splash_nvfp4_expand(packed.zw, scale_pair >> 8, low1, high1);
-      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(nvfp4_stage + token * D) + 4 * pair_in_row;
+      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(dst + token * D) + 4 * pair_in_row;
       target[0] = low0;
       target[1] = high0;
       target[2] = low1;
@@ -436,7 +437,7 @@ inline void splash_attention_chunk_split(
         if (General && first + p >= page_end)
           break;
         const SplashKvPageTensors<CacheElement> pt = addressing.page(page_table[first + p]);
-        expand_nvfp4_chunk_page(pt.keys, pt.key_scales);
+        expand_nvfp4_chunk_page(pt.keys, pt.key_scales, nvfp4_stage);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_group == p) {
           auto keys = key_tokens(nvfp4_stage);
@@ -551,19 +552,27 @@ inline void splash_attention_chunk_split(
             atomic_fetch_or_explicit(&scratch.raised[splash_chunk_raised_word<M>(y + 8 * r)],
                                      1u << splash_chunk_raised_place<M>(y + 8 * r), memory_order_relaxed);
     }
+    const float prev_sum = scratch.sums[lane];
     splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!raise && splash_chunk_raises<M>(scratch))
       return false;
+    constexpr float PvSkipTol = Quantized ? 1e-5f : 1e-4f;
+    bool pv_active[Pages];
+#pragma unroll
+    for (ushort p = 0; p < Pages; ++p)
+      pv_active[p] = simd_any(!(scratch.reduced[p * M + lane] <= prev_sum * PvSkipTol));
     splash_chunk_sum_weights<M>(scratch, thread_index);
 #pragma unroll
     for (ushort p = 0; p < Pages; ++p) {
       if (General && first + p >= page_end)
         break;
+      if (!pv_active[p])
+        continue;
       auto weights = page_weights(scratch.weights + p * M * N);
       if constexpr (IsNvfp4) {
         const SplashKvPageTensors<CacheElement> pt = addressing.page(page_table[first + p]);
-        expand_nvfp4_chunk_page(pt.values, pt.value_scales);
+        expand_nvfp4_chunk_page(pt.values, pt.value_scales, nvfp4_stage);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto values = value_columns(nvfp4_stage + simd_group * 32);
         pv.run(weights, values, running);

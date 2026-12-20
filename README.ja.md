@@ -4,7 +4,7 @@
 
 # Splax — Apple Silicon 向け Muse Glimmer 1.5 最適化エンジン（Splash フォーク）
 
-[![Version](https://img.shields.io/badge/version-v2.1.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.1.0)
+[![Version](https://img.shields.io/badge/version-v2.2.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.2.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Upstream](https://img.shields.io/badge/upstream-incoai%2Fsplash%20v1.9.0-informational.svg)](https://github.com/incoai/splash/tree/1.9.0)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#ソースからのビルド)
@@ -17,18 +17,21 @@
 
 ### Muse Glimmer 1.5 × Apple Silicon 向けの追加機能
 
-[**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0)（Muse Glimmer 1.5 テキスト・画像・動画・LoRA・thinking budget 対応、Neural Engine FFN split、Metal 4 カーネル、永続プレフィックスキャッシュ）に、**Splax `v2.1.0`** では以下を追加しています。
+[**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0)（Muse Glimmer 1.5 テキスト・画像・動画・LoRA・thinking budget 対応、Neural Engine FFN split、Metal 4 カーネル、永続プレフィックスキャッシュ）に、**Splax `v2.2.0`** では以下を追加しています。
 
-1. **Muse Glimmer 1.5 ネイティブ 4-bit NVFP4 KV キャッシュ（`--kv-format nvfp4`）** *（v2.1.0 新機能）*
+1. **長文 Prefill / Decode 向け ロスレス Online PV-Skip** *（v2.2.0 新機能）*
+   - Training-Free・追加メモリゼロの Metal 4 最適化を Prefill（`chunk_attention`）と Decode/Tree 検証（`paged_attention`）の双方に実装（NVFP4 / INT8 / BF16 全形式対応）。32 トークンページの非正規化重み合計が実行中の分母の `1e-4` 未満（INT8 は `1e-5` 未満、BF16 精度 `7.8e-3` より 70 倍以上小さい領域）なら、V ページ読み込み・NVFP4 V デクオンタイズ・PV 行列積を丸ごとスキップ。
+   - M5 Max で **114K 文脈でも Decode 133.3 tok/s**（DFlash-2 `6.5 tok/cycle`）を維持（Meta 公式 `muse-inference` の 128K 公称 `45.8 tok/s` の **2.91×**）。
+2. **Muse Glimmer 1.5 ネイティブ 4-bit NVFP4 KV キャッシュ（`--kv-format nvfp4`）**
    - 全 52 層（Global NoPE 13 層＋Sliding-Window `w2047` 39 層）で Metal 4 E2M1＋E4M3（block-16）KV キャッシュに完全対応。QKV 書き込み・パスコミット・Prefill（`chunk_attention`）・Decode/Tree 検証（`paged_attention`）すべてを 8 KiB threadgroup SRAM ステージングで処理。
    - KV ページ容量を **INT8 比 -45.5%**（32 tok ページあたり `480 KiB` vs `880 KiB`）、**BF16 比 -71.9%** まで圧縮。Global 13 層の **1M トークン文脈が約 3.66 GiB** に収まります。
-2. **Vision / Dense Metal カーネル最適化**
+3. **Vision / Dense Metal カーネル最適化**
    - `vision_qkv_prepare` の `bfloat4` ベクトル化＋threadgroup キャッシュ RoPE
    - `dense_linear` の cooperative tensor store＋GELU-tanh の高速 `exp2`
    - `dense_attention` の base-2 lazy rescale＋16 KiB in-place タイル
-3. **HTTP `/v1/judgments` のマルチモーダル画像対応（`images` フィールド）**
+4. **HTTP `/v1/judgments` のマルチモーダル画像対応（`images` フィールド）**
    - エンジン側の `image_spans` / `pixel_provider` 対応を HTTP `/v1/judgments` に公開（`server/scoring.py` / `server/frontend.py`）。低遅延な Vision スコアリングに利用可能。
-4. **文脈認識型の日本語出力ガード（`SPLASH_JA_GUARD=1`）**
+5. **文脈認識型の日本語出力ガード（`SPLASH_JA_GUARD=1`）**
    - オプトインで日本語会話中の簡体字・英語混入を抑止しつつ、コードブロックや明示的な引用は保護。
 
 ### Muse Glimmer 1.5（30B）実測ベンチマーク（Apple M5 Max）
@@ -59,7 +62,8 @@
 | 短文 英語コード（173 in → 256 out、2回平均） | 175.6 tok/s（`6.2–7.1` tok/cycle） | **171.6 tok/s**（`6.4–6.7` tok/cycle） | -2.3% |
 | 36K 長文 Prefill（36,069 in） | 27.2 秒（`1,328` tok/s） | 30.3 秒（`1,191` tok/s） | -10.3% |
 | 36K 長文 Decode（128 out） | 62.5 tok/s（`2.6` tok/cycle） | **60.1 tok/s**（`2.6` tok/cycle） | -3.8% |
-| 69K Needle-in-a-Haystack（`69,349` in） | — | **100% 完全正答**（TTFT `65.4 秒`、Decode **97.6 tok/s**、`4.3` tok/cycle） | 検証済み |
+| 69K Needle-in-a-Haystack（`69,349` in） | — | **100% 完全正答**（TTFT `65.7 秒`、Decode **97.7 tok/s**、`4.3` tok/cycle） | 検証済み |
+| 114K 長文（`114,177` in、`v2.2.0` PV-Skip） | — | TTFT `125.5 秒`、Decode **133.3 tok/s**（`6.5` tok/cycle） | Meta 128K（`45.8`）の **2.91×** |
 
 #### 3. 実運用での速度・ツール呼出レスポンス（`INT4-Q4_K`）
 
@@ -72,8 +76,8 @@
 ### 今後のロードマップ（Muse 1.5 長文・Apple Silicon 最適化）
 
 - [x] **ネイティブ 4-bit NVFP4 KV キャッシュ（`--kv-format nvfp4`）** *（`v2.1.0` で実装済み）*
-- [ ] **ハイブリッド KV キャッシュ**（Global 層 NVFP4 / Sliding-Window 層 BF16、Meta QAD 設計準拠）
-- [ ] **Training-Free ブロック疎 Prefill**（64K 以上で任意 ON）および **Paged KV 疎 Decode** による 128K〜1M 域の高速化
+- [x] **長文 Prefill / Decode 向け ロスレス Online PV-Skip**（NVFP4 / INT8 / BF16 全形式対応） *（`v2.2.0` で実装済み）*
+- [ ] **QK ブロック疎 Prefill / Decode**（256K〜1M 域向けの任意 top-K ページ枝刈り）
 
 ### ソースからのビルド
 

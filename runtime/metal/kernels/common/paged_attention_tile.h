@@ -304,10 +304,13 @@ inline void splash_attention_page_softmax(
                             ? 1.0f
                             : fast::exp(previous_max - next_max);
     previous_scale[fused_row] = scale;
-    row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
+    const float next_sum = row_sum[fused_row] * scale + local_sum;
+    row_sum[fused_row] = next_sum;
     row_max[fused_row] = next_max;
-    if (scale != 1.0f)
-      atomic_store_explicit(rescale, 1u, memory_order_relaxed);
+    constexpr float PvSkipTol = Quantized ? 1e-5f : 1e-4f;
+    const uint flag = (scale != 1.0f ? 1u : 0u) | (!(local_sum <= next_sum * PvSkipTol) ? 2u : 0u);
+    if (flag)
+      atomic_fetch_or_explicit(rescale, flag, memory_order_relaxed);
   }
   // Masked tokens stay exactly zero whatever their stored value scale holds.
   float4 low_scales(1.0f), high_scales(1.0f);
@@ -546,25 +549,29 @@ inline void splash_paged_attention_tile(
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
-    if constexpr (IsNvfp4) {
-      expand_nvfp4_page(tensors.values, tensors.value_scales);
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (atomic_load_explicit(rescale, memory_order_relaxed)) {
-#pragma unroll
-      for (ushort index = 0; index < running.get_capacity(); ++index) {
-        if (!running_full && !running.is_valid_element(index))
-          continue;
-        auto coordinates = running.get_multidimensional_index(index);
-        running[index] *= previous_scale[coordinates[1]];
+    const uint flags = atomic_load_explicit(rescale, memory_order_relaxed);
+    if (flags != 0u) {
+      if constexpr (IsNvfp4) {
+        expand_nvfp4_page(tensors.values, tensors.value_scales);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
-    }
-    if constexpr (IsNvfp4) {
-      pv.run(p0, v0, running);
-    } else {
-      auto vt = tensor(tensors.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
-      auto vs = vt.template slice<N, D>(0, 0);
-      pv.run(p0, vs, running);
+      if (flags & 1u) {
+#pragma unroll
+        for (ushort index = 0; index < running.get_capacity(); ++index) {
+          if (!running_full && !running.is_valid_element(index))
+            continue;
+          auto coordinates = running.get_multidimensional_index(index);
+          running[index] *= previous_scale[coordinates[1]];
+        }
+      }
+      if constexpr (IsNvfp4) {
+        pv.run(p0, v0, running);
+      } else {
+        auto vt = tensor(tensors.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
+        auto vs = vt.template slice<N, D>(0, 0);
+        pv.run(p0, vs, running);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

@@ -4,7 +4,7 @@
 
 # Splax — Muse Glimmer 1.5-Optimized Fork of Splash for Apple Silicon
 
-[![Version](https://img.shields.io/badge/version-v2.1.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.1.0)
+[![Version](https://img.shields.io/badge/version-v2.2.0-brightgreen.svg)](https://github.com/rioq0w0p/splax/releases/tag/v2.2.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Upstream](https://img.shields.io/badge/upstream-incoai%2Fsplash%20v1.9.0-informational.svg)](https://github.com/incoai/splash/tree/1.9.0)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#building-from-source)
@@ -17,18 +17,21 @@
 
 ### Why Splax for Muse Glimmer 1.5 on Mac
 
-Built on [**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0) (Muse Glimmer 1.5 text/image/video/LoRA/thinking-budget support, Neural Engine FFN split, Metal 4 kernels, persistent prefix cache), **Splax `v2.1.0`** adds:
+Built on [**incoai/splash** v1.9.0](https://github.com/incoai/splash/tree/1.9.0) (Muse Glimmer 1.5 text/image/video/LoRA/thinking-budget support, Neural Engine FFN split, Metal 4 kernels, persistent prefix cache), **Splax `v2.2.0`** adds:
 
-1. **Native 4-bit NVFP4 KV Cache for Muse Glimmer 1.5 (`--kv-format nvfp4`)** *(New in v2.1.0)*
+1. **Lossless Online PV-Skip for Long-Context Prefill & Decode** *(New in v2.2.0)*
+   - Training-free, zero-extra-memory Metal 4 optimization in both `chunk_attention` (Prefill) and `paged_attention` (Decode / Tree-Verify) across NVFP4, INT8, and BF16 KV caches: skips V-page memory loads, NVFP4 V dequantization, and PV matmuls whenever a 32-token page's total unnormalized weight sum is `< 1e-4` (`1e-5` for INT8) of the running softmax denominator (well below BF16's `7.8e-3` ULP).
+   - Sustains **133.3 tok/s** (`6.5 tok/cycle` DFlash-2) at **114K context** on M5 Max (**2.91×** Meta official `muse-inference`'s `45.8 tok/s` at 128K).
+2. **Native 4-bit NVFP4 KV Cache for Muse Glimmer 1.5 (`--kv-format nvfp4`)**
    - Full Metal 4 E2M1 + E4M3 (block-16) KV cache across all 52 layers (13 Global NoPE + 39 Sliding-Window `w2047`), covering QKV store, path commit, Prefill (`chunk_attention`), and Decode/Tree-Verify (`paged_attention`) via 8 KiB threadgroup SRAM staging.
    - Cuts KV page memory by **45.5% vs INT8** (`480 KiB` vs `880 KiB` per 32-token page) and **71.9% vs BF16** — fitting a full **1M-token context** on the 13 Global layers in **~3.66 GiB** of KV cache.
-2. **Vision & Dense Metal Kernel Optimizations**
+3. **Vision & Dense Metal Kernel Optimizations**
    - Vectorized `vision_qkv_prepare` with `bfloat4` and threadgroup-cached RoPE
    - Cooperative tensor stores in `dense_linear` and fast `exp2` in GELU-tanh
    - Base-2 lazy rescale and 16 KiB in-place tile in `dense_attention`
-3. **Multimodal HTTP `/v1/judgments` (`images` support)**
+4. **Multimodal HTTP `/v1/judgments` (`images` support)**
    - Exposes `images` on HTTP `/v1/judgments` (`server/scoring.py`, `server/frontend.py`) backed by engine-level `image_spans` / `pixel_provider` for low-latency Vision scoring.
-4. **Context-Aware Japanese Output Guard (`SPLASH_JA_GUARD=1`)**
+5. **Context-Aware Japanese Output Guard (`SPLASH_JA_GUARD=1`)**
    - Opt-in token-level guard that suppresses unwanted Simplified Chinese / English bleed in Japanese conversations while preserving code blocks and quoted terms.
 
 ### Muse Glimmer 1.5 (30B) Benchmarks on Apple M5 Max
@@ -59,7 +62,8 @@ Measured on **Apple M5 Max (40-core GPU, 64 GiB)** with `Muse-Glimmer-1.5-30B-IN
 | Short EN Coding (173 in → 256 out, 2-run avg) | 175.6 tok/s (`6.2–7.1` tok/cycle) | **171.6 tok/s** (`6.4–6.7` tok/cycle) | -2.3% |
 | 36K Long Context Prefill (36,069 in) | 27.2 s (`1,328` tok/s) | 30.3 s (`1,191` tok/s) | -10.3% |
 | 36K Long Context Decode (128 out) | 62.5 tok/s (`2.6` tok/cycle) | **60.1 tok/s** (`2.6` tok/cycle) | -3.8% |
-| 69K Needle-in-a-Haystack (`69,349` in) | — | **100% exact recall** (`65.4 s` TTFT, **97.6 tok/s** decode, `4.3` tok/cycle) | Verified |
+| 69K Needle-in-a-Haystack (`69,349` in) | — | **100% exact recall** (`65.7 s` TTFT, **97.7 tok/s** decode, `4.3` tok/cycle) | Verified |
+| 114K Long Context (`114,177` in, `v2.2.0` PV-Skip) | — | `125.5 s` TTFT, **133.3 tok/s** decode (`6.5` tok/cycle) | **2.91×** Meta 128K (`45.8`) |
 
 #### 3. Real-World Responsiveness & Agent Tool Calling (`INT4-Q4_K`)
 
@@ -72,8 +76,8 @@ Measured on **Apple M5 Max (40-core GPU, 64 GiB)** with `Muse-Glimmer-1.5-30B-IN
 ### Roadmap (Muse Glimmer 1.5 Long-Context & Apple Silicon Tuning)
 
 - [x] **Native 4-bit NVFP4 KV Cache (`--kv-format nvfp4`)** for Muse Glimmer 1.5 *(shipped in `v2.1.0`)*
-- [ ] **Hybrid KV Cache** (Global layers NVFP4 / Sliding-Window layers BF16, aligned with Meta QAD design)
-- [ ] **Training-Free Block-Sparse Prefill** (64K+ opt-in) & **Paged KV Sparse Decode** for 128K–1M contexts
+- [x] **Lossless Online PV-Skip** for long-context Prefill & Decode across NVFP4 / INT8 / BF16 *(shipped in `v2.2.0`)*
+- [ ] **QK Block-Sparse Prefill & Decode** (optional top-K page pruning for 256K–1M contexts)
 
 ### Building from Source
 
